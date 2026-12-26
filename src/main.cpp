@@ -12,10 +12,10 @@ void drawCenteredBoot(const char* title, const char* subtitle) {
   const int cy = tft.height() / 2;
 
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.drawString(title, cx, cy - 16, 4);
+  tft.drawString(title, cx, cy - 12, 2);
 
   tft.setTextColor(TFT_SILVER, TFT_BLACK);
-  tft.drawString(subtitle, cx, cy + 16, 2);
+  tft.drawString(subtitle, cx, cy + 12, 1);
 }
 
 void drawCenteredWatchFace(const char* timeStr, const char* dateStr) {
@@ -30,10 +30,10 @@ void drawCenteredWatchFace(const char* timeStr, const char* dateStr) {
   const int cy = faceSprite.height() / 2;
 
   faceSprite.setTextColor(TFT_WHITE, TFT_BLACK);
-  faceSprite.drawString(timeStr, cx, cy - 10, 7);
+  faceSprite.drawString(timeStr, cx, cy - 8, 4);
 
   faceSprite.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  faceSprite.drawString(dateStr, cx, cy + 34, 2);
+  faceSprite.drawString(dateStr, cx, cy + 24, 1);
 
   faceSprite.pushSprite(0, 0);
 }
