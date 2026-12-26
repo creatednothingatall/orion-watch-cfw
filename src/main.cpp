@@ -40,13 +40,19 @@ void drawCenteredWatchFace(const char* timeStr, const char* dateStr) {
 
 void setup() {
   Serial.begin(115200);
-  tft.init();
-  tft.setRotation(0);
+  delay(500);
+  Serial.println("BOOT: Orion CFW starting");
 
 #ifdef TFT_BL
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
+  Serial.println("BL: IO36 HIGH");
 #endif
+
+  tft.init();
+  tft.setRotation(0);
+  tft.invertDisplay(true); // Flip to false if colors look inverted
+  Serial.printf("TFT: %dx%d\n", tft.width(), tft.height());
 
   drawCenteredBoot("ORION OS", "BOOTING...");
   delay(1200);
@@ -65,6 +71,7 @@ void loop() {
     snprintf(timeBuf, sizeof(timeBuf), "%02lu:%02lu", (secs / 60) % 24, secs % 60);
     snprintf(dateBuf, sizeof(dateBuf), "SAT 26 DEC");
 
+    Serial.printf("TICK: %s\n", timeBuf);
     drawCenteredWatchFace(timeBuf, dateBuf);
   }
 }
