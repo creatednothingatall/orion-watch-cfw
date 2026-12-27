@@ -385,6 +385,7 @@ static String jsonField(const String &j, const char *key) {
   int e = j.indexOf('"', s);
   return e < 0 ? "" : j.substring(s, e);
 }
+static void startRinging(uint32_t now, const char *label);
 static void handleBle(String line) {
   line.trim();
   // Strip Gadgetbridge / CircuitMess Connect framing: \x10GB({...})
@@ -611,8 +612,8 @@ static void render(uint32_t now) {
       centre(109, 1, MID, mode == M_TIMER ? "BACK:RESET/EXIT" : "BACK:CLOCKS");
       lastBig = lastSub = "";
     }
-    if (big != lastBig) { centre(42, 2, BRIGHT, big); lastBig = big; }
-    if (sub != lastSub) {
+    if (String(big) != lastBig) { centre(42, 2, BRIGHT, big); lastBig = big; }
+    if (String(sub) != lastSub) {
       gfx->fillRect(8, 72, 112, 30, BG);
       centre(74, 1, AMBER, sub);
       centre(94, 1, MID, mode == M_TIMER ? (timerRun ? "CLK:PAUSE" : "L/R:MIN CLK:GO")
