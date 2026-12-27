@@ -140,14 +140,40 @@ static void drawHud() {
   gfx->fillRect(5, 110, 118, 14, PIP_BG);
   gfx->setTextColor(PIP_AMBER, PIP_BG);
   gfx->setCursor(6, 113);
-  gfx->print("SYNCED HUD OK");
+  gfx->print("HOLD 13: RESYNC");
+}
+
+static void resyncDisplay() {
+  Serial.println("DIONOS: RESYNC LCD");
+  setBacklight(false);
+
+  // Longer hard reset + settle to clear ST7735 white-screen glitches after USB replug
+  pinMode(TFT_RST_PIN, OUTPUT);
+  digitalWrite(TFT_RST_PIN, HIGH);
+  delay(40);
+  digitalWrite(TFT_RST_PIN, LOW);
+  delay(150);
+  digitalWrite(TFT_RST_PIN, HIGH);
+  delay(300);
+
+  bool busOk = bus->begin(12000000);
+  bool gfxOk = gfx->begin(12000000);
+  Serial.printf("DIONOS bus=%d gfx=%d\n", busOk, gfxOk);
+
+  gfx->fillScreen(PIP_BG);
+  gfx->displayOn();
+  gfx->invertDisplay(true);
+
+  hudCleared = false;
+  drawHud();
+  delay(40);
+  setBacklight(true);
 }
 
 void setup() {
   lastResetReason = esp_reset_reason();
   parseCompileTime();
 
-  // Keep backlight off during cold-boot / USB-replug sync
   setBacklight(false);
 
   Serial.begin(115200);
@@ -160,25 +186,7 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
 
-  // Full ST7735 hardware reset + settle before SPI init
-  pinMode(TFT_RST_PIN, OUTPUT);
-  digitalWrite(TFT_RST_PIN, HIGH);
-  delay(30);
-  digitalWrite(TFT_RST_PIN, LOW);
-  delay(120);
-  digitalWrite(TFT_RST_PIN, HIGH);
-  delay(220);
-
-  bool busOk = bus->begin(12000000);
-  bool gfxOk = gfx->begin(12000000);
-  Serial.printf("DIONOS bus=%d gfx=%d\n", busOk, gfxOk);
-
-  gfx->displayOn();
-  gfx->invertDisplay(true);
-  hudCleared = false;
-  drawHud();
-  delay(40);
-  setBacklight(true);
+  resyncDisplay();
 }
 
 void loop() {
@@ -187,10 +195,24 @@ void loop() {
   static bool prev13 = HIGH;
   static bool prev34 = HIGH;
   static bool prev35 = HIGH;
+  static uint32_t btn13HeldSince = 0;
 
   bool cur13 = digitalRead(SIDE_BTN_PIN);
   bool cur34 = digitalRead(JOG_A_PIN);
   bool cur35 = digitalRead(JOG_B_PIN);
+
+  // Hold IO13 for 1.5s to force a clean LCD re-sync if replugging USB leaves it white
+  if (cur13 == LOW) {
+    if (btn13HeldSince == 0) btn13HeldSince = now;
+    if (now - btn13HeldSince >= 1500) {
+      btn13HeldSince = now + 5000; // prevent repeat trigger while still held
+      resyncDisplay();
+      lastDrawMs = millis();
+      return;
+    }
+  } else {
+    btn13HeldSince = 0;
+  }
 
   if ((prev13 == HIGH && cur13 == LOW) ||
       (prev34 == HIGH && cur34 == LOW) ||
