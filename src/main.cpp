@@ -416,4 +416,94 @@ static void runBleScan() {
 
 static void drawRadarCanvas() {
   const int cx = 64;
-  
+  const int cy = 66;
+  const int maxR = 36;
+
+  gfx->fillRect(14, 24, 100, 82, PB_BG);
+  gfx->drawCircle(cx, cy, 12, PB_DIM);
+  gfx->drawCircle(cx, cy, 24, PB_DIM);
+  gfx->drawCircle(cx, cy, maxR, PB_MID);
+  gfx->drawFastHLine(cx - maxR, cy, maxR * 2, PB_DIM);
+  gfx->drawFastVLine(cx, cy - maxR, maxR * 2, PB_DIM);
+
+  for (size_t i = 0; i < scanResults.size(); i++) {
+    float norm = (float)(scanResults[i].rssi + 100) / 65.0f;
+    if (norm < 0.15f) norm = 0.15f;
+    if (norm > 1.0f) norm = 1.0f;
+    float r = (1.0f - norm) * (maxR - 4);
+    float ang = (float)i * 0.5236f + 0.25f;
+    int bx = cx + (int)(cosf(ang) * r);
+    int by = cy + (int)(sinf(ang) * r);
+    uint16_t blipCol = (scanResults[i].rssi > -60) ? PB_AMBER : PB_BRIGHT;
+    gfx->fillCircle(bx, by, 2, blipCol);
+  }
+
+  int sx = cx + (int)(cosf(radarAngle) * maxR);
+  int sy = cy + (int)(sinf(radarAngle) * maxR);
+  gfx->drawLine(cx, cy, sx, sy, PB_BRIGHT);
+  gfx->fillCircle(cx, cy, 2, PB_AMBER);
+
+  for (int x = 16; x < 112; x += 2) {
+    int wy = 113 + (int)(sinf((float)x * 0.25f + radarAngle * 3.0f) * 3.0f);
+    gfx->drawPixel(x, wy, PB_MID);
+  }
+
+  radarAngle += 0.35f;
+  if (radarAngle > 6.28318f) radarAngle -= 6.28318f;
+}
+
+static String extractJsonField(const String &json, const char *key) {
+  String pat = String("\"") + key + "\":\"";
+  int s = json.indexOf(pat);
+  if (s < 0) return "";
+  s += pat.length();
+  int e = json.indexOf("\"", s);
+  if (e < 0) return "";
+  return json.substring(s, e);
+}
+
+static void handleBlePacket(const String &raw) {
+  String line = raw;
+  line.trim();
+  if (line.length() == 0) return;
+
+  wakeAndTouch(millis());
+
+  if (line.equalsIgnoreCase("hello")) {
+    sendBleTx("hello;");
+    return;
+  }
+
+  int tIdx = line.indexOf("setTime(");
+  if (tIdx >= 0) {
+    int eIdx = line.indexOf(")", tIdx);
+    if (eIdx > tIdx) {
+      applyEpochTime((time_t)line.substring(tIdx + 8, eIdx).toDouble());
+      return;
+    }
+  }
+
+  bool allDigits = line.length() >= 10 && line.length() <= 13;
+  for (size_t i = 0; allDigits && i < line.length(); i++) {
+    if (!isDigit(line[i])) allDigits = false;
+  }
+  if (allDigits) {
+    unsigned long long v = strtoull(line.c_str(), nullptr, 10);
+    if (v > 100000000000ULL) v /= 1000ULL;
+    applyEpochTime((time_t)v);
+    return;
+  }
+
+  if (line.indexOf("notify") >= 0 || line.indexOf("\"title\"") >= 0 || line.indexOf("\"body\"") >= 0) {
+    String title = extractJsonField(line, "title");
+    String body  = extractJsonField(line, "body");
+    if (title.length() > 0 || body.length() > 0) {
+      pushAlert(title, body);
+      uiMode = MODE_ALERTS;
+      uiDirty = true;
+    }
+  }
+}
+
+class ServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *, NimBLEConnInfo &) override { bleConnected = true; uiDirty
