@@ -1,11 +1,11 @@
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 
-static constexpr int TFT_BL_PIN  = 32;
-static constexpr int TFT_RST_PIN = 21;
-static constexpr int TFT_DC_PIN  = 22;
-static constexpr int TFT_MOSI    = 23;
-static constexpr int TFT_SCK     = 24;
+static constexpr int TFT_BL_PIN  = 36;
+static constexpr int TFT_RST_PIN = 17;
+static constexpr int TFT_DC_PIN  = 18;
+static constexpr int TFT_MOSI    = 19;
+static constexpr int TFT_SCK     = 20;
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(
   TFT_DC_PIN,
@@ -19,7 +19,7 @@ Arduino_GFX *gfx = new Arduino_ST7735(
   bus,
   TFT_RST_PIN,
   0 /* rotation */,
-  false /* IPS */,
+  true /* IPS */,
   128 /* width */,
   128 /* height */
 );
@@ -29,32 +29,27 @@ void setup() {
   delay(800);
 
   pinMode(TFT_BL_PIN, OUTPUT);
-  digitalWrite(TFT_BL_PIN, HIGH);
+  digitalWrite(TFT_BL_PIN, LOW); // Active-low backlight ON
 
-  // Manual hardware reset pulse matching schematic TFT_RESET (IO21)
   pinMode(TFT_RST_PIN, OUTPUT);
   digitalWrite(TFT_RST_PIN, LOW);
   delay(50);
   digitalWrite(TFT_RST_PIN, HIGH);
   delay(150);
 
-  Serial.print("bus->begin: ");
-  Serial.println(bus->begin());
-  Serial.print("gfx->begin: ");
-  Serial.println(gfx->begin());
+  bool busOk = bus->begin();
+  bool gfxOk = gfx->begin();
+  Serial.printf("bus=%d gfx=%d\n", busOk, gfxOk);
 
-  gfx->fillScreen(0xF800); // Red
-  delay(1000);
-  gfx->fillScreen(0x07E0); // Green
-  delay(1000);
-  gfx->fillScreen(0x001F); // Blue
-  delay(1000);
+  gfx->invertDisplay(true);
   gfx->fillScreen(0x0000);
+  gfx->fillRect(0, 0, 128, 42, 0xF800);
+  gfx->fillRect(0, 42, 128, 42, 0x07E0);
+  gfx->fillRect(0, 84, 128, 44, 0x001F);
   gfx->setTextColor(0xFFFF, 0x0000);
-  gfx->setCursor(10, 56);
+  gfx->setCursor(8, 56);
   gfx->setTextSize(2);
   gfx->println("ORION OK");
-  Serial.println("SCHEMATIC TFT DONE");
 }
 
 void loop() {
