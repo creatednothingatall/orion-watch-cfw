@@ -1,9 +1,6 @@
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
-#include <BLE2902.h>
+#include <NimBLEDevice.h>
 #include <esp_system.h>
 #include <sys/time.h>
 #include <time.h>
@@ -34,9 +31,9 @@ Arduino_GFX *gfx = new Arduino_ST7735(
   bus, TFT_RST_PIN, 1, true, 128, 128, 0, 32, 0, 32
 );
 
-static BLEServer *pServer = nullptr;
-static BLECharacteristic *pTxCharacteristic = nullptr;
-static bool bleConnected = false;
+static NimBLEServer *pServer = nullptr;
+static NimBLECharacteristic *pTxCharacteristic = nullptr;
+static volatile bool bleConnected = false;
 static bool oldBleConnected = false;
 static bool timeSynced = false;
 
@@ -71,7 +68,7 @@ static String extractJsonField(const String &json, const char *key) {
 }
 
 static void applyEpochTime(time_t epochSec) {
-  if (epochSec < 1700000000) return; // Ignore obviously invalid small numbers
+  if (epochSec < 1700000000) return;
   timeval tv{};
   tv.tv_sec = epochSec;
   tv.tv_usec = 0;
@@ -88,7 +85,6 @@ static void handleBlePacket(const String &raw) {
   lastRxRaw = line;
   Serial.printf("BLE RX: %s\n", line.c_str());
 
-  // Gadgetbridge / Bangle-style setTime(<epoch>)
   int tIdx = line.indexOf("setTime(");
   if (tIdx >= 0) {
     int endIdx = line.indexOf(")", tIdx);
@@ -98,7 +94,6 @@ static void handleBlePacket(const String &raw) {
     }
   }
 
-  // Raw 10-digit Unix timestamp fallback
   bool allDigits = line.length() >= 10 && line.length() <= 13;
   for (size_t i = 0; allDigits && i < line.length(); i++) {
     if (!isDigit(line[i])) allDigits = false;
@@ -109,7 +104,6 @@ static void handleBlePacket(const String &raw) {
     applyEpochTime((time_t)v);
   }
 
-  // JSON notification payload
   if (line.indexOf("notify") >= 0 || line.indexOf("\"title\"") >= 0 || line.indexOf("\"body\"") >= 0) {
     String title = extractJsonField(line, "title");
     String body  = extractJsonField(line, "body");
@@ -125,28 +119,34 @@ static void handleBlePacket(const String &raw) {
   }
 }
 
-class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer *server) override {
+class ServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *server, NimBLEConnInfo &connInfo) override {
+    (void)server;
+    (void)connInfo;
     bleConnected = true;
     Serial.println("BLE CONNECTED");
   }
-  void onDisconnect(BLEServer *server) override {
+  void onDisconnect(NimBLEServer *server, NimBLEConnInfo &connInfo, int reason) override {
+    (void)server;
+    (void)connInfo;
+    (void)reason;
     bleConnected = false;
     Serial.println("BLE DISCONNECTED");
   }
 };
 
-class RxCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *pCharacteristic) override {
-    String val = pCharacteristic->getValue().c_str();
-    if (val.length() == 0) return;
+class RxCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *pCharacteristic, NimBLEConnInfo &connInfo) override {
+    (void)connInfo;
+    NimBLEAttValue val = pCharacteristic->getValue();
+    if (val.size() == 0) return;
 
-    // Log raw chunk immediately in case packets don't end with \n
-    Serial.printf("BLE CHUNK (%u): %s\n", (unsigned)val.length(), val.c_str());
-    handleBlePacket(val);
+    String chunk(reinterpret_cast<const char *>(val.data()), val.size());
+    Serial.printf("BLE CHUNK (%u): %s\n", (unsigned)chunk.length(), chunk.c_str());
+    handleBlePacket(chunk);
 
-    for (size_t i = 0; i < val.length(); i++) {
-      char c = val[i];
+    for (size_t i = 0; i < chunk.length(); i++) {
+      char c = chunk[i];
       if (c == '\n' || c == '\r') {
         if (rxBuffer.length() > 0) {
           handleBlePacket(rxBuffer);
@@ -161,27 +161,28 @@ class RxCallbacks : public BLECharacteristicCallbacks {
 };
 
 static void setupBle() {
-  BLEDevice::init("CircuitMess Orion Watch");
-  pServer = BLEDevice::createServer();
+  NimBLEDevice::init("CircuitMess Orion Watch");
+  pServer = NimBLEDevice::createServer();
   pServer->setCallbacks(new ServerCallbacks());
 
-  BLEService *pService = pServer->createService(SERVICE_UUID);
+  NimBLEService *pService = pServer->createService(SERVICE_UUID);
   pTxCharacteristic = pService->createCharacteristic(
-    CHARACTERISTIC_UUID_TX, BLECharacteristic::PROPERTY_NOTIFY
+    CHARACTERISTIC_UUID_TX,
+    NIMBLE_PROPERTY::NOTIFY
   );
-  pTxCharacteristic->addDescriptor(new BLE2902());
 
-  BLECharacteristic *pRxCharacteristic = pService->createCharacteristic(
+  NimBLECharacteristic *pRxCharacteristic = pService->createCharacteristic(
     CHARACTERISTIC_UUID_RX,
-    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+    NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR
   );
   pRxCharacteristic->setCallbacks(new RxCallbacks());
 
   pService->start();
-  BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+
+  NimBLEAdvertising *pAdvertising = NimBLEDevice::getAdvertising();
   pAdvertising->addServiceUUID(SERVICE_UUID);
-  pAdvertising->setScanResponse(true);
-  BLEDevice::startAdvertising();
+  pAdvertising->enableScanResponse(true);
+  pAdvertising->start();
 }
 
 static void drawPage() {
@@ -275,7 +276,7 @@ void loop() {
 
   if (!bleConnected && oldBleConnected) {
     delay(300);
-    pServer->startAdvertising();
+    NimBLEDevice::startAdvertising();
     oldBleConnected = false;
   }
   if (bleConnected && !oldBleConnected) {
