@@ -91,6 +91,8 @@ static NimBLECharacteristic *txChar = nullptr;
 static volatile bool bleConn = false;
 static bool bleInit = false, timeSynced = false, rtcOk = false;
 static String rxBuf;
+static String lastRx = "<none>";
+static int rxPackets = 0;
 static int cachedSec = -1;
 static float cachedVolts = -1;
 
@@ -388,7 +390,7 @@ static String jsonField(const String &j, const char *key) {
   String out;
   for (int i = s + 1; i < (int)j.length(); i++) {
     char c = j[i];
-    if (c == '\' && i + 1 < (int)j.length()) { out += j[++i]; continue; }
+    if (c == 92 && i + 1 < (int)j.length()) { out += j[++i]; continue; }
     if (c == '"') break;
     out += c;
   }
@@ -396,6 +398,7 @@ static String jsonField(const String &j, const char *key) {
 }
 static void handleBle(const String &raw) {
   String line = raw; line.trim();
+  if (line.length()) { lastRx = line; rxPackets++; if (mode == M_ALERTS) uiDirty = true; }
   if (!line.length()) return;
   wakeTouch(millis());
   if (line.equalsIgnoreCase("hello")) {
@@ -733,6 +736,8 @@ static void render(uint32_t now) {
         centre(28 + i * 26, 1, i == 0 ? AMBER : MID, alerts[i].title.substring(0, 18));
         centre(39 + i * 26, 1, BRIGHT, alerts[i].body.substring(0, 18));
       }
+      centre(104, 1, MID, String("RX:") + rxPackets + " " + lastRx.substring(0, 14));
+      centre(115, 1, DIM, lastRx.substring(14, 32));
       break;
     default: break;
   }
