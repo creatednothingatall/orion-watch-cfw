@@ -812,14 +812,11 @@ void setup() {
   loadPrefs(); applyTz(); backlight(false);
   Wire.begin(I2C_SDA, I2C_SCL);
   readRtc();
-  pinMode(TFT_RST, OUTPUT);
-  digitalWrite(TFT_RST, LOW); delay(120);
-  digitalWrite(TFT_RST, HIGH); delay(240);
-  bus->begin(8000000); gfx->begin(8000000);
-  gfx->displayOn(); gfx->invertDisplay(true);
-
-  backlight(true);
+  Serial.println("DIONOS boot: display init");
+  gfx->begin(8000000);
   gfx->fillScreen(BG);
+  backlight(true);
+  Serial.println("DIONOS boot: display ok");
   gfx->drawRoundRect(2, 2, 124, 124, 6, BRIGHT);
   centre(20, 2, BRIGHT, "DIONOS");
   centre(42, 1, AMBER, "ROBCO-ORION v2.7");
