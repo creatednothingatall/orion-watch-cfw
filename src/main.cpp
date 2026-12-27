@@ -1069,8 +1069,15 @@ static float jsonNum(const String &j, const char *key, float dflt) {
 static void sendGb(const String &msg) {
   if (!bleConn || !txChar) return;
   String m = msg + "\n";
-  txChar->setValue((const uint8_t *)m.c_str(), m.length());
-  txChar->notify();
+  // Default BLE MTU only carries 20 bytes per notification; anything longer
+  // arrived truncated ("Unterminated object"). Chunk it, Gadgetbridge
+  // reassembles by line.
+  for (size_t i = 0; i < m.length(); i += 20) {
+    size_t n = min((size_t)20, m.length() - i);
+    txChar->setValue((const uint8_t *)m.c_str() + i, n);
+    txChar->notify();
+    if (i + n < m.length()) delay(15);
+  }
 }
 static void handleBle(const String &raw) {
   String line = raw; line.trim();
@@ -1166,6 +1173,7 @@ class RxCb : public NimBLECharacteristicCallbacks {
 };
 static void setupBle() {
   NimBLEDevice::init(DEVICE_NAME);
+  NimBLEDevice::setMTU(247);
   NimBLEServer *srv = NimBLEDevice::createServer();
   srv->setCallbacks(new SrvCb());
   NimBLEService *svc = srv->createService(SVC_UUID);
