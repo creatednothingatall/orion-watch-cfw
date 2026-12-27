@@ -1,7 +1,14 @@
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
 #include <esp_system.h>
+#include <sys/time.h>
+#include <time.h>
 
+// Working Orion Watch display baseline (IO25 intentionally untouched)
 static constexpr int TFT_BL_PIN   = 36; // Active-low backlight
 static constexpr int TFT_RST_PIN  = 17;
 static constexpr int TFT_DC_PIN   = 18;
@@ -9,6 +16,12 @@ static constexpr int TFT_MOSI     = 19;
 static constexpr int TFT_SCK      = 20;
 static constexpr int BAT_ADC_PIN  = 12;
 
+// Nordic UART Service UUIDs confirmed on stock Orion Watch
+#define SERVICE_UUID           "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define CHARACTERISTIC_UUID_RX "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+#define CHARACTERISTIC_UUID_TX "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+
+// Pip-Boy RGB565 palette
 static constexpr uint16_t PIP_BG    = 0x0000;
 static constexpr uint16_t PIP_GREEN = 0x07E0;
 static constexpr uint16_t PIP_DIM   = 0x0320;
@@ -17,23 +30,26 @@ static constexpr uint16_t PIP_AMBER = 0xFD20;
 Arduino_DataBus *bus = new Arduino_ESP32SPI(
   TFT_DC_PIN, GFX_NOT_DEFINED, TFT_SCK, TFT_MOSI, GFX_NOT_DEFINED
 );
-
 Arduino_GFX *gfx = new Arduino_ST7735(
   bus, TFT_RST_PIN, 1, true, 128, 128, 0, 32, 0, 32
 );
+
+static BLEServer *pServer = nullptr;
+static BLECharacteristic *pTxCharacteristic = nullptr;
+static bool bleConnected = false;
+static bool oldBleConnected = false;
+static bool timeSynced = false;
+
+static String rxBuffer = "";
+static String lastRxRaw = "";
+static String lastNotifTitle = "NO ALERTS";
+static String lastNotifBody  = "";
+static uint32_t notifAlertUntil = 0;
 
 static uint8_t screenIdx = 0;
 static uint32_t lastPageMs = 0;
 static uint32_t lastDrawMs = 0;
 static bool chromeDirty = true;
-static int baseHH = 0, baseMM = 0, baseSS = 0;
-
-static void parseCompileTime() {
-  const char *t = __TIME__;
-  baseHH = (t[0] - '0') * 10 + (t[1] - '0');
-  baseMM = (t[3] - '0') * 10 + (t[4] - '0');
-  baseSS = (t[6] - '0') * 10 + (t[7] - '0');
-}
 
 static void setBacklight(bool on) {
   pinMode(TFT_BL_PIN, OUTPUT);
@@ -42,6 +58,130 @@ static void setBacklight(bool on) {
 
 static float readBatteryVolts() {
   return (analogReadMilliVolts(BAT_ADC_PIN) / 1000.0f) * 2.0f;
+}
+
+static String extractJsonField(const String &json, const char *key) {
+  String pat = String("\"") + key + "\":\"";
+  int start = json.indexOf(pat);
+  if (start < 0) return "";
+  start += pat.length();
+  int end = json.indexOf("\"", start);
+  if (end < 0) return "";
+  return json.substring(start, end);
+}
+
+static void applyEpochTime(time_t epochSec) {
+  if (epochSec < 1700000000) return; // Ignore obviously invalid small numbers
+  timeval tv{};
+  tv.tv_sec = epochSec;
+  tv.tv_usec = 0;
+  settimeofday(&tv, nullptr);
+  timeSynced = true;
+  Serial.printf("BLE TIME SYNCED: %lu\n", (unsigned long)epochSec);
+}
+
+static void handleBlePacket(const String &raw) {
+  String line = raw;
+  line.trim();
+  if (line.length() == 0) return;
+
+  lastRxRaw = line;
+  Serial.printf("BLE RX: %s\n", line.c_str());
+
+  // Gadgetbridge / Bangle-style setTime(<epoch>)
+  int tIdx = line.indexOf("setTime(");
+  if (tIdx >= 0) {
+    int endIdx = line.indexOf(")", tIdx);
+    if (endIdx > tIdx) {
+      double epoch = line.substring(tIdx + 8, endIdx).toDouble();
+      applyEpochTime((time_t)epoch);
+    }
+  }
+
+  // Raw 10-digit Unix timestamp fallback
+  bool allDigits = line.length() >= 10 && line.length() <= 13;
+  for (size_t i = 0; allDigits && i < line.length(); i++) {
+    if (!isDigit(line[i])) allDigits = false;
+  }
+  if (allDigits) {
+    unsigned long long v = strtoull(line.c_str(), nullptr, 10);
+    if (v > 100000000000ULL) v /= 1000ULL;
+    applyEpochTime((time_t)v);
+  }
+
+  // JSON notification payload
+  if (line.indexOf("notify") >= 0 || line.indexOf("\"title\"") >= 0 || line.indexOf("\"body\"") >= 0) {
+    String title = extractJsonField(line, "title");
+    String body  = extractJsonField(line, "body");
+    if (title.length() == 0) title = extractJsonField(line, "src");
+    if (title.length() > 0 || body.length() > 0) {
+      lastNotifTitle = title.length() ? title : "ALERT";
+      lastNotifBody  = body;
+      notifAlertUntil = millis() + 8000;
+      screenIdx = 2;
+      chromeDirty = true;
+      lastPageMs = millis();
+    }
+  }
+}
+
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *server) override {
+    bleConnected = true;
+    Serial.println("BLE CONNECTED");
+  }
+  void onDisconnect(BLEServer *server) override {
+    bleConnected = false;
+    Serial.println("BLE DISCONNECTED");
+  }
+};
+
+class RxCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *pCharacteristic) override {
+    String val = pCharacteristic->getValue().c_str();
+    if (val.length() == 0) return;
+
+    // Log raw chunk immediately in case packets don't end with \n
+    Serial.printf("BLE CHUNK (%u): %s\n", (unsigned)val.length(), val.c_str());
+    handleBlePacket(val);
+
+    for (size_t i = 0; i < val.length(); i++) {
+      char c = val[i];
+      if (c == '\n' || c == '\r') {
+        if (rxBuffer.length() > 0) {
+          handleBlePacket(rxBuffer);
+          rxBuffer = "";
+        }
+      } else {
+        rxBuffer += c;
+        if (rxBuffer.length() > 512) rxBuffer = "";
+      }
+    }
+  }
+};
+
+static void setupBle() {
+  BLEDevice::init("CircuitMess Orion Watch");
+  pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new ServerCallbacks());
+
+  BLEService *pService = pServer->createService(SERVICE_UUID);
+  pTxCharacteristic = pService->createCharacteristic(
+    CHARACTERISTIC_UUID_TX, BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pTxCharacteristic->addDescriptor(new BLE2902());
+
+  BLECharacteristic *pRxCharacteristic = pService->createCharacteristic(
+    CHARACTERISTIC_UUID_RX,
+    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+  );
+  pRxCharacteristic->setCallbacks(new RxCallbacks());
+
+  pService->start();
+  BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->setScanResponse(true);
+  BLEDevice::startAdvertising();
 }
 
 static void drawPage() {
@@ -54,49 +194,61 @@ static void drawPage() {
   }
 
   float vbat = readBatteryVolts();
-  uint32_t sec = (uint32_t)baseHH * 3600 + (uint32_t)baseMM * 60 + baseSS + (millis() / 1000);
+  time_t nowSec = time(nullptr);
+  struct tm *t = localtime(&nowSec);
 
   gfx->setTextSize(1);
   gfx->setTextColor(PIP_AMBER, PIP_BG);
   gfx->setCursor(6, 6);
-  gfx->printf("DIONOS P%u  %.2fV", (unsigned)(screenIdx + 1), vbat);
+  gfx->printf("P%u %s %.2fV", (unsigned)(screenIdx + 1), bleConnected ? "BLE" : "---", vbat);
 
   gfx->fillRect(5, 22, 118, 83, PIP_BG);
   if (screenIdx == 0) {
     gfx->setTextSize(3);
     gfx->setTextColor(PIP_GREEN, PIP_BG);
     gfx->setCursor(8, 34);
-    gfx->printf("%02lu:%02lu", (unsigned long)((sec / 3600) % 24), (unsigned long)((sec / 60) % 60));
+    gfx->printf("%02d:%02d", t->tm_hour, t->tm_min);
+
     gfx->setTextSize(1);
     gfx->setTextColor(PIP_DIM, PIP_BG);
     gfx->setCursor(8, 72);
-    gfx->print(__DATE__);
+    gfx->printf("%02d/%02d/%04d %s",
+                t->tm_mday, t->tm_mon + 1, t->tm_year + 1900,
+                timeSynced ? "SYNC" : "WAIT");
   } else if (screenIdx == 1) {
     gfx->setTextSize(1);
     gfx->setTextColor(PIP_GREEN, PIP_BG);
     gfx->setCursor(8, 32);
+    gfx->printf("BLE : %s", bleConnected ? "LINKED" : "PAIRING");
+    gfx->setCursor(8, 48);
     gfx->printf("HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
-    gfx->setCursor(8, 50);
-    gfx->printf("UP  : %lu s", (unsigned long)(millis() / 1000));
-    gfx->setCursor(8, 68);
-    gfx->printf("RST : %d", (int)esp_reset_reason());
+    gfx->setCursor(8, 64);
+    gfx->printf("RX  : %s", lastRxRaw.length() ? lastRxRaw.substring(0, 12).c_str() : "NONE");
   } else {
     gfx->setTextSize(1);
     gfx->setTextColor(PIP_AMBER, PIP_BG);
-    gfx->setCursor(8, 36);
-    gfx->print("BTN: UNMAPPED");
-    gfx->setCursor(8, 56);
-    gfx->print("MODE: AUTO-CYCLE");
+    gfx->setCursor(6, 28);
+    gfx->print(lastNotifTitle.substring(0, 18));
+    gfx->setTextColor(PIP_GREEN, PIP_BG);
+    gfx->setCursor(6, 46);
+    gfx->print(lastNotifBody.substring(0, 18));
+    if (lastNotifBody.length() > 18) {
+      gfx->setCursor(6, 60);
+      gfx->print(lastNotifBody.substring(18, 36));
+    }
+    if (lastNotifBody.length() > 36) {
+      gfx->setCursor(6, 74);
+      gfx->print(lastNotifBody.substring(36, 54));
+    }
   }
 
   gfx->setTextSize(1);
   gfx->setTextColor(PIP_DIM, PIP_BG);
   gfx->setCursor(6, 114);
-  gfx->print("AUTO 8s / CMD NEXT");
+  gfx->print(bleConnected ? "DIONOS BLE ONLINE" : "SCAN IN CM CONNECT");
 }
 
 void setup() {
-  parseCompileTime();
   setBacklight(false);
   Serial.begin(115200);
   analogReadResolution(12);
@@ -112,6 +264,8 @@ void setup() {
   gfx->begin(12000000);
   gfx->displayOn();
   gfx->invertDisplay(true);
+
+  setupBle();
   drawPage();
   setBacklight(true);
 }
@@ -119,19 +273,16 @@ void setup() {
 void loop() {
   uint32_t now = millis();
 
-  while (Serial.available() > 0) {
-    String cmd = Serial.readStringUntil('\n');
-    cmd.trim();
-    cmd.toUpperCase();
-    if (cmd == "NEXT") {
-      screenIdx = (screenIdx + 1) % 3;
-      chromeDirty = true;
-      lastPageMs = now;
-      drawPage();
-    }
+  if (!bleConnected && oldBleConnected) {
+    delay(300);
+    pServer->startAdvertising();
+    oldBleConnected = false;
+  }
+  if (bleConnected && !oldBleConnected) {
+    oldBleConnected = true;
   }
 
-  if (now - lastPageMs >= 8000) {
+  if ((int32_t)(now - notifAlertUntil) >= 0 && (now - lastPageMs >= 8000)) {
     screenIdx = (screenIdx + 1) % 3;
     chromeDirty = true;
     lastPageMs = now;
@@ -141,5 +292,5 @@ void loop() {
     lastDrawMs = now;
   }
 
-  delay(50);
+  delay(25);
 }
