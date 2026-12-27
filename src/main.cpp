@@ -21,15 +21,19 @@ void setup() {
   if (!gfx->begin()) {
     Serial.println("GFX: begin() failed");
   }
+
   gfx->fillScreen(RED);
   Serial.println("GFX: RED");
   delay(1000);
+
   gfx->fillScreen(GREEN);
   Serial.println("GFX: GREEN");
   delay(1000);
+
   gfx->fillScreen(BLUE);
   Serial.println("GFX: BLUE");
   delay(1000);
+
   gfx->fillScreen(BLACK);
   gfx->setTextColor(WHITE);
   gfx->setCursor(10, 56);
