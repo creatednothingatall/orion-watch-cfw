@@ -421,11 +421,17 @@ static void drawPipFrame(const char *title) {
 }
 
 static void drawMenuRow(int y, int h, uint16_t col, const String &text, bool selected) {
-  gfx->fillRect(10, y - 2, 108, h, selected ? PB_DIM : PB_BG);
-  if (y - 2 >= 22 && (y - 2) % 4 == 0 && !selected) {
-    gfx->drawFastHLine(10, y - 2, 108, 0x0120);
-  }
-  drawCenteredText(y, 1, col, text);
+  uint16_t bg = selected ? PB_DIM : PB_BG;
+  gfx->fillRect(10, y - 2, 108, h, bg);
+  gfx->setTextSize(1);
+  gfx->setTextColor(col, bg);
+  int16_t x1, y1;
+  uint16_t w, th;
+  gfx->getTextBounds(text.c_str(), 0, y, &x1, &y1, &w, &th);
+  int cx = (128 - (int)w) / 2;
+  if (cx < 12) cx = 12;
+  gfx->setCursor(cx, y);
+  gfx->print(text);
 }
 
 static void drawBatteryHud(int y, float vbat) {
@@ -796,7 +802,7 @@ static void playBootAnimation() {
   gfx->fillScreen(PB_BG);
   gfx->drawRoundRect(2, 2, 124, 124, 6, PB_BRIGHT);
   drawCenteredText(20, 2, PB_BRIGHT, "DIONOS");
-  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.6.5");
+  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.6.6");
   gfx->drawRect(11, 74, 106, 12, PB_MID);
 
   // ~6s smooth progress + ~1s hold = ~7 seconds total
@@ -1005,18 +1011,23 @@ static void renderUi(uint32_t now) {
   }
 
   if (uiMode == MODE_MENU) {
-    bool entering = uiDirty || (cachedMode != MODE_MENU);
+    bool entering = (cachedMode != MODE_MENU);
     if (entering) {
       drawPipFrame("MENU");
-      cachedListCursor = -1;
-    }
-    if (entering || menuCursor != cachedListCursor) {
       for (int i = 0; i < MENU_COUNT; i++) {
         int y = 23 + i * 14;
         bool sel = (i == menuCursor);
         drawMenuRow(y, 12, sel ? PB_AMBER : PB_BRIGHT,
                     sel ? (String("> ") + MENU_ITEMS[i] + " <") : String(MENU_ITEMS[i]), sel);
       }
+      cachedListCursor = menuCursor;
+    } else if (menuCursor != cachedListCursor) {
+      int prev = cachedListCursor;
+      if (prev >= 0 && prev < MENU_COUNT) {
+        drawMenuRow(23 + prev * 14, 12, PB_BRIGHT, String(MENU_ITEMS[prev]), false);
+      }
+      drawMenuRow(23 + menuCursor * 14, 12, PB_AMBER,
+                  String("> ") + MENU_ITEMS[menuCursor] + " <", true);
       cachedListCursor = menuCursor;
     }
     cachedMode = uiMode;
@@ -1025,18 +1036,23 @@ static void renderUi(uint32_t now) {
   }
 
   if (uiMode == MODE_CLOCKS) {
-    bool entering = uiDirty || (cachedMode != MODE_CLOCKS);
+    bool entering = (cachedMode != MODE_CLOCKS);
     if (entering) {
       drawPipFrame("CLOCKS");
-      cachedListCursor = -1;
-    }
-    if (entering || clockCursor != cachedListCursor) {
       for (int i = 0; i < CLOCK_COUNT; i++) {
         int y = 36 + i * 22;
         bool sel = (i == clockCursor);
         drawMenuRow(y, 14, sel ? PB_AMBER : PB_BRIGHT,
                     sel ? (String("> ") + CLOCK_ITEMS[i] + " <") : String(CLOCK_ITEMS[i]), sel);
       }
+      cachedListCursor = clockCursor;
+    } else if (clockCursor != cachedListCursor) {
+      int prev = cachedListCursor;
+      if (prev >= 0 && prev < CLOCK_COUNT) {
+        drawMenuRow(36 + prev * 22, 14, PB_BRIGHT, String(CLOCK_ITEMS[prev]), false);
+      }
+      drawMenuRow(36 + clockCursor * 22, 14, PB_AMBER,
+                  String("> ") + CLOCK_ITEMS[clockCursor] + " <", true);
       cachedListCursor = clockCursor;
     }
     cachedMode = uiMode;
@@ -1045,18 +1061,23 @@ static void renderUi(uint32_t now) {
   }
 
   if (uiMode == MODE_RF_MENU) {
-    bool entering = uiDirty || (cachedMode != MODE_RF_MENU);
+    bool entering = (cachedMode != MODE_RF_MENU);
     if (entering) {
       drawPipFrame("RF TOOLS");
-      cachedListCursor = -1;
-    }
-    if (entering || rfCursor != cachedListCursor) {
       for (int i = 0; i < RF_COUNT; i++) {
         int y = 30 + i * 19;
         bool sel = (i == rfCursor);
         drawMenuRow(y, 14, sel ? PB_AMBER : PB_BRIGHT,
                     sel ? (String("[") + RF_ITEMS[i] + "]") : String(RF_ITEMS[i]), sel);
       }
+      cachedListCursor = rfCursor;
+    } else if (rfCursor != cachedListCursor) {
+      int prev = cachedListCursor;
+      if (prev >= 0 && prev < RF_COUNT) {
+        drawMenuRow(30 + prev * 19, 14, PB_BRIGHT, String(RF_ITEMS[prev]), false);
+      }
+      drawMenuRow(30 + rfCursor * 19, 14, PB_AMBER,
+                  String("[") + RF_ITEMS[rfCursor] + "]", true);
       cachedListCursor = rfCursor;
     }
     cachedMode = uiMode;
@@ -1065,28 +1086,43 @@ static void renderUi(uint32_t now) {
   }
 
   if (uiMode == MODE_OPTIONS) {
-    int stateKey = (autoNtpOnBoot ? 1 : 0) | (vibEnabled ? 2 : 0) | (autoOffIdx << 2);
-    bool entering = uiDirty || (cachedMode != MODE_OPTIONS) || (stateKey != cachedListStateKey);
+    int stateKey = (autoNtpOnBoot ? 1 : 0) | (vibEnabled ? 2 : 0) | (autoOffIdx << 4);
+    bool entering = (cachedMode != MODE_OPTIONS);
+    String lines[OPT_COUNT] = {
+      "WIFI SETUP",
+      autoNtpOnBoot ? "AUTO NTP: ON" : "AUTO NTP: OFF",
+      String("VIB: ") + (vibEnabled ? "ON" : "OFF"),
+      String("SLEEP: ") + AUTO_OFF_LABELS[autoOffIdx],
+      "REBOOT WATCH",
+      "SLEEP NOW"
+    };
     if (entering) {
       drawPipFrame("OPTIONS");
-      cachedListCursor = -1;
-      cachedListStateKey = stateKey;
-    }
-    if (entering || optCursor != cachedListCursor) {
-      String lines[OPT_COUNT] = {
-        "WIFI SETUP",
-        autoNtpOnBoot ? "AUTO NTP: ON" : "AUTO NTP: OFF",
-        String("VIB: ") + (vibEnabled ? "ON" : "OFF"),
-        String("SLEEP: ") + AUTO_OFF_LABELS[autoOffIdx],
-        "REBOOT WATCH",
-        "SLEEP NOW"
-      };
       for (int i = 0; i < OPT_COUNT; i++) {
         int y = 24 + i * 16;
         bool sel = (i == optCursor);
         uint16_t col = (i == 5) ? PB_WARN : (sel ? PB_AMBER : PB_BRIGHT);
         drawMenuRow(y, 13, col, sel ? (String("> ") + lines[i] + " <") : lines[i], sel);
       }
+      cachedListCursor = optCursor;
+      cachedListStateKey = stateKey;
+    } else if (stateKey != cachedListStateKey) {
+      for (int i = 0; i < OPT_COUNT; i++) {
+        int y = 24 + i * 16;
+        bool sel = (i == optCursor);
+        uint16_t col = (i == 5) ? PB_WARN : (sel ? PB_AMBER : PB_BRIGHT);
+        drawMenuRow(y, 13, col, sel ? (String("> ") + lines[i] + " <") : lines[i], sel);
+      }
+      cachedListCursor = optCursor;
+      cachedListStateKey = stateKey;
+    } else if (optCursor != cachedListCursor) {
+      int prev = cachedListCursor;
+      if (prev >= 0 && prev < OPT_COUNT) {
+        uint16_t pcol = (prev == 5) ? PB_WARN : PB_BRIGHT;
+        drawMenuRow(24 + prev * 16, 13, pcol, lines[prev], false);
+      }
+      uint16_t ncol = (optCursor == 5) ? PB_WARN : PB_AMBER;
+      drawMenuRow(24 + optCursor * 16, 13, ncol, String("> ") + lines[optCursor] + " <", true);
       cachedListCursor = optCursor;
     }
     cachedMode = uiMode;
