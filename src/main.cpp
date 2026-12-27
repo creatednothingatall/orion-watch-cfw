@@ -1,42 +1,62 @@
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 
-static constexpr int BL_PIN = 36;
+static constexpr int TFT_BL_PIN  = 32;
+static constexpr int TFT_RST_PIN = 21;
+static constexpr int TFT_DC_PIN  = 22;
+static constexpr int TFT_MOSI    = 23;
+static constexpr int TFT_SCK     = 24;
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(
-  18 /* DC */,
-  GFX_NOT_DEFINED /* CS */,
-  20 /* SCK */,
-  19 /* MOSI */,
+  TFT_DC_PIN,
+  GFX_NOT_DEFINED /* CS tied to GND */,
+  TFT_SCK,
+  TFT_MOSI,
   GFX_NOT_DEFINED /* MISO */
 );
 
-Arduino_GFX *gfx = new Arduino_NV3023(
+Arduino_GFX *gfx = new Arduino_ST7735(
   bus,
-  17 /* RST */,
+  TFT_RST_PIN,
   0 /* rotation */,
-  true /* IPS */
+  false /* IPS */,
+  128 /* width */,
+  128 /* height */
 );
 
 void setup() {
   Serial.begin(115200);
   delay(800);
 
-  pinMode(BL_PIN, OUTPUT);
-  digitalWrite(BL_PIN, LOW); // Active-low backlight ON
+  pinMode(TFT_BL_PIN, OUTPUT);
+  digitalWrite(TFT_BL_PIN, HIGH);
 
-  if (!gfx->begin()) {
-    Serial.println("NV3023: begin() failed");
-  }
+  // Manual hardware reset pulse matching schematic TFT_RESET (IO21)
+  pinMode(TFT_RST_PIN, OUTPUT);
+  digitalWrite(TFT_RST_PIN, LOW);
+  delay(50);
+  digitalWrite(TFT_RST_PIN, HIGH);
+  delay(150);
+
+  Serial.print("bus->begin: ");
+  Serial.println(bus->begin());
+  Serial.print("gfx->begin: ");
+  Serial.println(gfx->begin());
 
   gfx->fillScreen(0xF800); // Red
-  gfx->fillRect(0, 32, 128, 32, 0x07E0); // Green band
-  gfx->fillRect(0, 64, 128, 32, 0x001F); // Blue band
-  gfx->fillRect(0, 96, 128, 32, 0x0000); // Black band
-  gfx->drawRect(0, 0, 128, 128, 0xFFFF); // White border
-  Serial.println("NV3023: DONE");
+  delay(1000);
+  gfx->fillScreen(0x07E0); // Green
+  delay(1000);
+  gfx->fillScreen(0x001F); // Blue
+  delay(1000);
+  gfx->fillScreen(0x0000);
+  gfx->setTextColor(0xFFFF, 0x0000);
+  gfx->setCursor(10, 56);
+  gfx->setTextSize(2);
+  gfx->println("ORION OK");
+  Serial.println("SCHEMATIC TFT DONE");
 }
 
 void loop() {
-  delay(5000);
+  delay(2000);
 }
