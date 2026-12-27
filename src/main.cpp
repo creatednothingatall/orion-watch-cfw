@@ -385,13 +385,8 @@ static String jsonField(const String &j, const char *key) {
   int e = j.indexOf('"', s);
   return e < 0 ? "" : j.substring(s, e);
 }
-static void startRinging(uint32_t now, const char *label);
-static void handleBle(String line) {
-  line.trim();
-  // Strip Gadgetbridge / CircuitMess Connect framing: \x10GB({...})
-  if (line.startsWith("\x10")) line.remove(0, 1);
-  if (line.startsWith("GB(") && line.endsWith(")"))
-    line = line.substring(3, line.length() - 1);
+static void handleBle(const String &raw) {
+  String line = raw; line.trim();
   if (!line.length()) return;
   wakeTouch(millis());
   if (line.equalsIgnoreCase("hello")) {
@@ -407,50 +402,24 @@ static void handleBle(String line) {
     applyEpoch((time_t)(v > 100000000000ULL ? v / 1000ULL : v));
     return;
   }
-  String type = jsonField(line, "t");
-  if (type == "notify") {
-    String src = jsonField(line, "src"), title = jsonField(line, "title");
-    String body = jsonField(line, "body");
-    if (!body.length()) body = jsonField(line, "subject");
-    if (!title.length()) title = jsonField(line, "sender");
-    pushAlert(src.length() ? src : title, title.length() && src.length()
-              ? title + ": " + body : body);
-    mode = M_ALERTS; uiDirty = true;
-  } else if (type == "call") {
-    String cmd = jsonField(line, "cmd"), name = jsonField(line, "name");
-    if (cmd == "incoming") {
-      pushAlert("CALL", name.length() ? name : jsonField(line, "number"));
-      mode = M_ALERTS; uiDirty = true;
-    }
-  } else if (type == "find" || type == "vibrate") {
-    startRinging(millis(), "FIND WATCH");
-  } else if (type == "musicinfo") {
-    String track = jsonField(line, "track"), artist = jsonField(line, "artist");
-    if (track.length()) alerts[0] = {"NOW PLAYING", artist + " - " + track};
-  } else if (type.length()) {
-    rfStatus = "BLE: " + type;  // visible in TIME SYNC, handy for debugging
+  String title = jsonField(line, "title"), body = jsonField(line, "body");
+  if (title.length() || body.length()) {
+    pushAlert(title, body); mode = M_ALERTS; uiDirty = true;
   }
 }
 class SrvCb : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer *, NimBLEConnInfo &) override {
-    bleConn = true; uiDirty = true;
-    if (txChar) {
-      const char *ver = "{\"t\":\"ver\",\"fw\":\"DIONOS-2.7\",\"hw\":\"Orion\"}\n";
-      txChar->setValue((const uint8_t *)ver, strlen(ver));
-      txChar->notify();
-    }
-  }
+  void onConnect(NimBLEServer *, NimBLEConnInfo &) override { bleConn = true; uiDirty = true; }
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override { bleConn = false; uiDirty = true; }
 };
 class RxCb : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &) override {
     NimBLEAttValue v = c->getValue();
-    // Accumulate across BLE packets; only parse complete lines.
-    for (size_t i = 0; i < v.size(); i++) {
-      char ch = (char)v.data()[i];
-      if (ch == '\n' || ch == '\r') {
+    String chunk((const char *)v.data(), v.size());
+    if (chunk.indexOf("notify") >= 0 || chunk.indexOf("setTime(") >= 0) handleBle(chunk);
+    for (char ch : chunk) {
+      if (ch == ';' || ch == '\n' || ch == '\r') {
         if (rxBuf.length()) { handleBle(rxBuf); rxBuf = ""; }
-      } else if ((rxBuf += ch).length() > 1024) rxBuf = "";
+      } else if ((rxBuf += ch).length() > 512) rxBuf = "";
     }
   }
 };
@@ -801,8 +770,7 @@ static void startWifiPick() {
 // ---------- setup / loop ----------
 void setup() {
   pinMode(VIBRO, OUTPUT); digitalWrite(VIBRO, LOW);
-  for (int p : LED_PINS) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
-  for (int p : RGB_PINS) { pinMode(p, OUTPUT); digitalWrite(p, HIGH); }
+  // LED/RGB pins left untouched until display is proven (GPIO45 is a strapping pin)
   for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) pinMode(p, INPUT_PULLDOWN);
   pinMode(CHRG_IN, INPUT_PULLUP);
   pinMode(USB_DETECT, INPUT_PULLDOWN);
@@ -812,25 +780,27 @@ void setup() {
   loadPrefs(); applyTz(); backlight(false);
   Wire.begin(I2C_SDA, I2C_SCL);
   readRtc();
-  Serial.println("DIONOS boot: display init");
-  gfx->begin(8000000);
-  gfx->fillScreen(BG);
+  pinMode(TFT_RST, OUTPUT);
+  digitalWrite(TFT_RST, LOW); delay(120);
+  digitalWrite(TFT_RST, HIGH); delay(240);
+  bus->begin(8000000); gfx->begin(8000000);
+  gfx->displayOn(); gfx->invertDisplay(true);
+
   backlight(true);
-  Serial.println("DIONOS boot: display ok");
+  gfx->fillScreen(BG);
   gfx->drawRoundRect(2, 2, 124, 124, 6, BRIGHT);
   centre(20, 2, BRIGHT, "DIONOS");
   centre(42, 1, AMBER, "ROBCO-ORION v2.7");
   gfx->drawRect(11, 74, 106, 12, MID);
   for (int i = 0; i <= 100; i++) {
     gfx->fillRect(12, 75, 104 * i / 100, 10, BRIGHT);
-    setLeds(i / 25);
     if (i % 5 == 0) {
       char b[16]; snprintf(b, sizeof(b), "BOOT %d%%", i);
       gfx->fillRect(10, 94, 108, 12, BG); centre(94, 1, MID, b);
     }
     delay(60);
   }
-  setLeds(0); pulseVibro(50); delay(940);
+  pulseVibro(50); delay(940);
 
   setupBle();
   if (autoNtp && savedSsid.length()) syncNtp(true);
