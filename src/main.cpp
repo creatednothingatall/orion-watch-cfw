@@ -64,13 +64,25 @@ static void setBacklight(bool on) {
 }
 
 static void resetDisplayWindow() {
-  // Normal mode (exits scroll/partial modes) + full 0..127 window
+  // Normal mode (exits scroll/partial modes)
   bus->sendCommand(0x13);
-  gfx->setAddrWindow(0, 0, 128, 128);
+
+  // Full 0..127 column window (CASET = 0x2A)
+  bus->sendCommand(0x2A);
+  bus->sendData(0x00);
+  bus->sendData(0x00);
+  bus->sendData(0x00);
+  bus->sendData(0x7F);
+
+  // Full 0..127 row window (RASET = 0x2B)
+  bus->sendCommand(0x2B);
+  bus->sendData(0x00);
+  bus->sendData(0x00);
+  bus->sendData(0x00);
+  bus->sendData(0x7F);
 }
 
 static void wipeEntireGlass(uint16_t color = PIP_BG) {
-  // Over-clear slightly past 128 in case controller GRAM is 132x162
   resetDisplayWindow();
   gfx->fillScreen(color);
   gfx->fillRect(0, 0, 128, 128, color);
@@ -207,9 +219,9 @@ static void drawWatchFace() {
 
   gfx->setCursor(6, 95);
   if (chipTemp > 0.0f && chipTemp < 120.0f) {
-    gfx->printf("%.1fC  %dMHz", chipTemp, getCpuFrequencyMhz());
+    gfx->printf("%.1fC  %luMHz", chipTemp, (unsigned long)getCpuFrequencyMhz());
   } else {
-    gfx->printf("CPU %dMHz", getCpuFrequencyMhz());
+    gfx->printf("CPU %luMHz", (unsigned long)getCpuFrequencyMhz());
   }
 
   // Footer
