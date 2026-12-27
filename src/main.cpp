@@ -390,7 +390,7 @@ static String jsonField(const String &j, const char *key) {
   String out;
   for (int i = s + 1; i < (int)j.length(); i++) {
     char c = j[i];
-    if (c == 92 && i + 1 < (int)j.length()) { out += j[++i]; continue; }
+    if (c == '\' && i + 1 < (int)j.length()) { out += j[++i]; continue; }
     if (c == '"') break;
     out += c;
   }
@@ -785,8 +785,7 @@ static void startWifiPick() {
 // ---------- setup / loop ----------
 void setup() {
   pinMode(VIBRO, OUTPUT); digitalWrite(VIBRO, LOW);
-  for (int p : LED_PINS) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
-  for (int p : RGB_PINS) { pinMode(p, OUTPUT); digitalWrite(p, HIGH); }
+  // LED/RGB pins untouched: driving GPIO45 white-screens the display
   for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) pinMode(p, INPUT_PULLDOWN);
   pinMode(CHRG_IN, INPUT_PULLUP);
   pinMode(USB_DETECT, INPUT_PULLDOWN);
@@ -810,14 +809,13 @@ void setup() {
   gfx->drawRect(11, 74, 106, 12, MID);
   for (int i = 0; i <= 100; i++) {
     gfx->fillRect(12, 75, 104 * i / 100, 10, BRIGHT);
-    setLeds(i / 25);
     if (i % 5 == 0) {
       char b[16]; snprintf(b, sizeof(b), "BOOT %d%%", i);
       gfx->fillRect(10, 94, 108, 12, BG); centre(94, 1, MID, b);
     }
     delay(60);
   }
-  setLeds(0); pulseVibro(50); delay(940);
+  pulseVibro(50); delay(940);
 
   setupBle();
   if (autoNtp && savedSsid.length()) syncNtp(true);
