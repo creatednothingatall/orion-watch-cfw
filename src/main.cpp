@@ -11,8 +11,8 @@ static constexpr uint16_t COLOR_BLUE  = 0x001F;
 Arduino_DataBus *bus = new Arduino_ESP32SPI(
   18 /* DC */, -1 /* CS */, 20 /* SCK */, 19 /* MOSI */, GFX_NOT_DEFINED /* MISO */
 );
-Arduino_GFX *gfx = new Arduino_ST7735(
-  bus, 17 /* RST */, 0 /* rotation */, true /* IPS */, 128 /* width */, 128 /* height */
+Arduino_GFX *gfx = new Arduino_ST7789(
+  bus, 17 /* RST */, 0 /* rotation */, false /* IPS */, 128 /* width */, 128 /* height */
 );
 
 void setup() {
@@ -48,5 +48,5 @@ void setup() {
 }
 
 void loop() {
-  delay(5000);
+  delay(1000);
 }
