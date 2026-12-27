@@ -92,7 +92,11 @@ static volatile bool bleConn = false;
 static bool bleInit = false, timeSynced = false, rtcOk = false;
 static String rxBuf;
 static String lastRx = "<none>";
+static String rxHist[3];
 static int rxPackets = 0;
+static uint32_t alertAt = 0;
+static int lastScroll = -1;
+static int rxBytes = 0, rxChunks = 0;
 static int cachedSec = -1;
 static float cachedVolts = -1;
 
@@ -377,6 +381,7 @@ static bool syncNtp(bool show) {
 static void pushAlert(const String &title, const String &body) {
   alerts[2] = alerts[1]; alerts[1] = alerts[0];
   alerts[0] = {title.length() ? title : "ALERT", body};
+  alertAt = millis(); lastScroll = -1;
   pulseVibro(90);
 }
 static String jsonField(const String &j, const char *key) {
@@ -398,7 +403,7 @@ static String jsonField(const String &j, const char *key) {
 }
 static void handleBle(const String &raw) {
   String line = raw; line.trim();
-  if (line.length()) { lastRx = line; rxPackets++; if (mode == M_ALERTS) uiDirty = true; }
+  if (line.length()) { rxHist[2]=rxHist[1]; rxHist[1]=rxHist[0]; rxHist[0]=line; lastRx = line; rxPackets++; if (mode == M_ALERTS) uiDirty = true; }
   if (!line.length()) return;
   wakeTouch(millis());
   if (line.equalsIgnoreCase("hello")) {
@@ -433,6 +438,7 @@ class SrvCb : public NimBLEServerCallbacks {
 class RxCb : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &) override {
     NimBLEAttValue v = c->getValue();
+    rxBytes += v.size(); rxChunks++;
     String chunk((const char *)v.data(), v.size());
     for (char ch : chunk) {
       if (ch == ';' || ch == '\n' || ch == '\r') {
@@ -497,6 +503,20 @@ static void updateClocks(uint32_t now) {
       digitalWrite(VIBRO, HIGH); vibroOffAt = now + 400; nextRingAt = now + 650;
     }
   }
+}
+
+
+static int wrapText(int y, int maxLines, uint16_t col, String txt) {
+  int lines = 0;
+  while (txt.length() && lines < maxLines) {
+    if ((int)txt.length() <= 20) { centre(y + lines * 11, 1, col, txt); lines++; break; }
+    int cut = txt.lastIndexOf(' ', 20);
+    if (cut < 8) cut = 20;
+    centre(y + lines * 11, 1, col, txt.substring(0, cut));
+    txt = txt.substring(cut); txt.trim();
+    lines++;
+  }
+  return lines;
 }
 
 // ---------- watch face ----------
@@ -567,6 +587,49 @@ static void render(uint32_t now) {
     return;
   }
   if (mode == M_WATCH) { drawWatch(t, vbat); return; }
+  if (mode == M_ALERTS) {
+    // wrap body into lines
+    String lines[24]; int n = 0; String txt = alerts[0].body;
+    while (txt.length() && n < 24) {
+      if ((int)txt.length() <= 20) { lines[n++] = txt; break; }
+      int cut = txt.lastIndexOf(' ', 20);
+      if (cut < 8) cut = 20;
+      lines[n++] = txt.substring(0, cut);
+      txt = txt.substring(cut); txt.trim();
+    }
+    const int VIS = 8;
+    int maxScroll = max(0, n - VIS);
+    int scroll = 0;
+    if (maxScroll > 0) {
+      uint32_t el = now - alertAt;
+      uint32_t cycle = 1500 + (uint32_t)maxScroll * 800 + 2000;
+      uint32_t ph = el % cycle;
+      if (ph < 1500) scroll = 0;
+      else if (ph < 1500 + (uint32_t)maxScroll * 800) scroll = 1 + (ph - 1500) / 800;
+      else scroll = maxScroll;
+      if (scroll > maxScroll) scroll = maxScroll;
+    }
+    if (!uiDirty && cachedMode == mode && scroll == lastScroll) return;
+    gfx->fillScreen(BG);
+    gfx->fillRect(0, 0, 128, 16, DIM);
+    centre(4, 1, AMBER, alerts[0].title.substring(0, 20));
+    gfx->drawFastHLine(0, 16, 128, BRIGHT);
+    gfx->setTextSize(1); gfx->setTextColor(BRIGHT, BG);
+    for (int i = 0; i < VIS && scroll + i < n; i++) {
+      gfx->setCursor(6, 24 + i * 12);
+      gfx->print(lines[scroll + i]);
+    }
+    if (maxScroll > 0) {
+      int barH = max(10, 96 * VIS / n);
+      int barY = 20 + (96 - barH) * scroll / maxScroll;
+      gfx->fillRect(124, 20, 2, 96, DIM);
+      gfx->fillRect(124, barY, 2, barH, AMBER);
+    }
+    centre(117, 1, MID, "BACK:EXIT");
+    lastScroll = scroll; cachedMode = mode; uiDirty = false;
+    return;
+  }
+
   if (mode == M_MENU)  { drawList("MENU", MENU, countOf(MENU), menuCur, 23, 14, "> ", " <"); return; }
   if (mode == M_CLOCKS){ drawList("CLOCKS", CLOCKS, countOf(CLOCKS), clockCur, 36, 22, "> ", " <"); return; }
   if (mode == M_RF_MENU){ drawList("RF TOOLS", RF, countOf(RF), rfCur, 26, 15, "[", "]"); return; }
@@ -730,15 +793,14 @@ static void render(uint32_t now) {
       }
       if (rfCur != 3) centre(112, 1, MID, "L/R:SCROLL BACK:RET");
       break;
-    case M_ALERTS:
-      frame("ALERT LOG");
-      for (int i = 0; i < 3; i++) {
-        centre(28 + i * 26, 1, i == 0 ? AMBER : MID, alerts[i].title.substring(0, 18));
-        centre(39 + i * 26, 1, BRIGHT, alerts[i].body.substring(0, 18));
-      }
-      centre(104, 1, MID, String("RX:") + rxPackets + " " + lastRx.substring(0, 14));
-      centre(115, 1, DIM, lastRx.substring(14, 32));
+    case M_ALERTS: {
+      frame("ALERT");
+      int used = wrapText(26, 2, AMBER, alerts[0].title);
+      wrapText(26 + used * 11 + 6, 6, BRIGHT, alerts[0].body);
+      if (alerts[1].title.length())
+        centre(114, 1, MID, String("PREV: ") + alerts[1].title.substring(0, 14));
       break;
+    }
     default: break;
   }
   cachedMode = mode; uiDirty = false;
