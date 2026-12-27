@@ -9,6 +9,8 @@ static constexpr int TFT_DC_PIN     = 18;
 static constexpr int TFT_MOSI       = 19;
 static constexpr int TFT_SCK        = 20;
 static constexpr int SIDE_BTN_PIN   = 13;
+static constexpr int JOG_A_PIN      = 34;
+static constexpr int JOG_B_PIN      = 35;
 static constexpr int BAT_ADC_PIN    = 12;
 
 // Pip-Boy RGB565 palette
@@ -37,6 +39,7 @@ Arduino_GFX *gfx = new Arduino_ST7735(
 
 static esp_reset_reason_t lastResetReason;
 static uint32_t lastDrawMs = 0;
+static uint32_t lastLogMs = 0;
 static uint32_t btnPressCount = 0;
 static bool hudCleared = false;
 static int baseHH = 0, baseMM = 0, baseSS = 0;
@@ -122,65 +125,92 @@ static void drawHud() {
   gfx->setCursor(8, 63);
   gfx->print(__DATE__);
 
-  // Telemetry & side-button counter
+  // Telemetry & live pin states
   int b13 = digitalRead(SIDE_BTN_PIN);
+  int b34 = digitalRead(JOG_A_PIN);
+  int b35 = digitalRead(JOG_B_PIN);
+
   gfx->fillRect(5, 82, 118, 21, PIP_BG);
   gfx->setCursor(6, 84);
-  gfx->printf("%.2fV  H:%luK", vbatt, (unsigned long)(ESP.getFreeHeap() / 1024));
+  gfx->printf("%.2fV  HIT:%lu", vbatt, (unsigned long)btnPressCount);
   gfx->setCursor(6, 95);
-  gfx->printf("IO13:%d  HIT:%lu", b13, (unsigned long)btnPressCount);
+  gfx->printf("13:%d 34:%d 35:%d", b13, b34, b35);
 
   // Footer
   gfx->fillRect(5, 110, 118, 14, PIP_BG);
   gfx->setTextColor(PIP_AMBER, PIP_BG);
   gfx->setCursor(6, 113);
-  gfx->print("BASELINE HUD OK");
+  gfx->print("SYNCED HUD OK");
 }
 
 void setup() {
   lastResetReason = esp_reset_reason();
   parseCompileTime();
 
+  // Keep backlight off during cold-boot / USB-replug sync
+  setBacklight(false);
+
   Serial.begin(115200);
-  delay(350);
+  delay(250);
   Serial.printf("DIONOS HUD rst=%s\n", resetReasonShort(lastResetReason));
 
   pinMode(SIDE_BTN_PIN, INPUT_PULLUP);
+  pinMode(JOG_A_PIN, INPUT_PULLUP);
+  pinMode(JOG_B_PIN, INPUT_PULLUP);
   analogReadResolution(12);
   analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
 
-  setBacklight(false);
-
-  // Hard LCD reset before SPI init to avoid cold-boot white-screen sync issues
+  // Full ST7735 hardware reset + settle before SPI init
   pinMode(TFT_RST_PIN, OUTPUT);
-  digitalWrite(TFT_RST_PIN, LOW);
-  delay(80);
   digitalWrite(TFT_RST_PIN, HIGH);
-  delay(160);
+  delay(30);
+  digitalWrite(TFT_RST_PIN, LOW);
+  delay(120);
+  digitalWrite(TFT_RST_PIN, HIGH);
+  delay(220);
 
   bool busOk = bus->begin(12000000);
   bool gfxOk = gfx->begin(12000000);
   Serial.printf("DIONOS bus=%d gfx=%d\n", busOk, gfxOk);
 
+  gfx->displayOn();
   gfx->invertDisplay(true);
+  hudCleared = false;
   drawHud();
+  delay(40);
   setBacklight(true);
 }
 
 void loop() {
   uint32_t now = millis();
 
-  static bool prevBtn = HIGH;
-  bool curBtn = digitalRead(SIDE_BTN_PIN);
-  if (prevBtn == HIGH && curBtn == LOW) {
+  static bool prev13 = HIGH;
+  static bool prev34 = HIGH;
+  static bool prev35 = HIGH;
+
+  bool cur13 = digitalRead(SIDE_BTN_PIN);
+  bool cur34 = digitalRead(JOG_A_PIN);
+  bool cur35 = digitalRead(JOG_B_PIN);
+
+  if ((prev13 == HIGH && cur13 == LOW) ||
+      (prev34 == HIGH && cur34 == LOW) ||
+      (prev35 == HIGH && cur35 == LOW)) {
     btnPressCount++;
-    Serial.printf("IO13 PRESS #%lu\n", (unsigned long)btnPressCount);
+    Serial.printf("BTN HIT #%lu (13=%d 34=%d 35=%d)\n",
+                  (unsigned long)btnPressCount, cur13, cur34, cur35);
     hudCleared = false;
     drawHud();
     lastDrawMs = now;
-    delay(180);
+    delay(150);
   }
-  prevBtn = curBtn;
+  prev13 = cur13;
+  prev34 = cur34;
+  prev35 = cur35;
+
+  if (now - lastLogMs >= 1000) {
+    Serial.printf("PINS 13=%d 34=%d 35=%d\n", cur13, cur34, cur35);
+    lastLogMs = now;
+  }
 
   if (now - lastDrawMs >= 500) {
     drawHud();
