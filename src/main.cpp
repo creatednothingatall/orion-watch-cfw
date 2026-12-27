@@ -2,12 +2,17 @@
 #include <Arduino_GFX_Library.h>
 
 static constexpr int BL_PIN = 36;
+static constexpr uint16_t COLOR_BLACK = 0x0000;
+static constexpr uint16_t COLOR_WHITE = 0xFFFF;
+static constexpr uint16_t COLOR_RED   = 0xF800;
+static constexpr uint16_t COLOR_GREEN = 0x07E0;
+static constexpr uint16_t COLOR_BLUE  = 0x001F;
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(
   18 /* DC */, -1 /* CS */, 20 /* SCK */, 19 /* MOSI */, GFX_NOT_DEFINED /* MISO */
 );
 
-// Try 240x240 ST7789 with IPS on first (common on small watch modules)
+// Start with ST7789 240x240 inverted (most common when active-low BL lights the glass)
 Arduino_GFX *gfx = new Arduino_ST7789(
   bus, 17 /* RST */, 0 /* rotation */, true /* IPS */, 240 /* width */, 240 /* height */
 );
@@ -17,31 +22,34 @@ void setup() {
   delay(800);
 
   pinMode(BL_PIN, OUTPUT);
-  digitalWrite(BL_PIN, HIGH);
-  Serial.println("BL=HIGH");
+  digitalWrite(BL_PIN, LOW); // Backlight ON (active-low)
+  Serial.println("BL=LOW (ON)");
 
   if (!gfx->begin()) {
     Serial.println("GFX: begin() failed");
   }
 
-  gfx->fillScreen(0xF800); // Red
-  delay(1200);
-  gfx->fillScreen(0x07E0); // Green
-  delay(1200);
-  gfx->fillScreen(0x001F); // Blue
-  delay(1200);
-
   gfx->invertDisplay(true);
-  gfx->fillScreen(0xFFFF);
-  delay(1200);
+  gfx->fillScreen(COLOR_RED);
+  Serial.println("RED");
+  delay(1500);
 
-  // Flip backlight polarity in case IO36 is active-low
-  digitalWrite(BL_PIN, LOW);
-  Serial.println("BL=LOW");
-  gfx->invertDisplay(false);
-  gfx->fillScreen(0xF800);
+  gfx->fillScreen(COLOR_GREEN);
+  Serial.println("GREEN");
+  delay(1500);
+
+  gfx->fillScreen(COLOR_BLUE);
+  Serial.println("BLUE");
+  delay(1500);
+
+  gfx->fillScreen(COLOR_BLACK);
+  gfx->setTextColor(COLOR_WHITE, COLOR_BLACK);
+  gfx->setCursor(20, 110);
+  gfx->setTextSize(3);
+  gfx->println("ORION OK");
+  Serial.println("DONE");
 }
 
 void loop() {
-  delay(2000);
+  delay(5000);
 }
