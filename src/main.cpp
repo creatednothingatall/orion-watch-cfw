@@ -5,6 +5,7 @@
 #include <esp_system.h>
 #include <sys/time.h>
 #include <time.h>
+#include <cmath>
 #include <vector>
 
 // Confirmed Orion Watch display & battery pins (schematic v1.0)
@@ -26,11 +27,6 @@ static constexpr int LEVER_LEFT     = 40; // Jog wheel direction 2 (active-HIGH)
 #define SERVICE_UUID           "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 #define CHARACTERISTIC_UUID_RX "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 #define CHARACTERISTIC_UUID_TX "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
-
-// Wi-Fi credentials (leave empty to use BLE/manual fallback)
-static const char *WIFI_SSID = "";
-static const char *WIFI_PASS = "";
-static const char *NTP_TZ    = "GMT0BST,M3.5.0/1,M10.5.0";
 
 // Pip-Boy 3000 RGB565 palette
 static constexpr uint16_t PB_BG      = 0x0000;
@@ -63,7 +59,7 @@ static int spoofIdx = 0;
 
 static const char *const MENU_ITEMS[] = {
   "STAT FACE",
-  "WIFI NTP",
+  "TIME SYNC",
   "RADIO INFO",
   "HACKS LAB",
   "ALERTS"
@@ -106,6 +102,8 @@ static String lastAlertBody  = "Waiting for packet";
 
 static bool uiDirty = true;
 static uint32_t lastTickMs = 0;
+static uint32_t lastRadarMs = 0;
+static float radarAngle = 0.0f;
 static int cachedMin = -1;
 static int cachedSec = -1;
 static float cachedVolts = -1.0f;
@@ -143,7 +141,6 @@ static void drawPipFrame(const char *title) {
   gfx->drawFastHLine(4, 19, 120, PB_BRIGHT);
   drawCenteredText(8, 1, PB_AMBER, title);
 
-  // Subtle CRT horizontal scanlines
   for (int y = 22; y < 122; y += 4) {
     gfx->drawFastHLine(6, y, 116, 0x0120);
   }
@@ -169,7 +166,7 @@ static int batteryPercent(float v) {
 
 static void drawBatteryBar(int y, float v) {
   int pct = batteryPercent(v);
-  int segs = (pct + 19) / 20; // 0..5 bars
+  int segs = (pct + 19) / 20;
   int startX = 16;
   int segW = 16;
   int gap = 3;
@@ -191,52 +188,14 @@ static void applyEpochTime(time_t epochSec) {
   timeval tv{.tv_sec = epochSec, .tv_usec = 0};
   settimeofday(&tv, nullptr);
   timeSynced = true;
+  hackStatus = "BLE TIME SYNCED";
   uiDirty = true;
 }
 
-static void syncNtpOverWifi() {
-  hackStatus = "WIFI SYNC...";
-  uiDirty = true;
-
-  if (strlen(WIFI_SSID) == 0) {
-    hackStatus = "NO SSID SET";
-    uiDirty = true;
-    return;
-  }
-
-  // Pause BLE advertising to avoid 2.4GHz contention during Wi-Fi sync
-  if (bleInitialized) {
-    NimBLEDevice::getAdvertising()->stop();
-  }
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-
-  uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - start < 10000)) {
-    delay(200);
-  }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    configTzTime(NTP_TZ, "pool.ntp.org", "time.nist.gov");
-    struct tm timeinfo{};
-    if (getLocalTime(&timeinfo, 8000)) {
-      timeSynced = true;
-      hackStatus = "NTP LOCKED";
-    } else {
-      hackStatus = "NTP TIMEOUT";
-    }
-  } else {
-    hackStatus = "WIFI FAIL";
-  }
-
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
-
-  if (bleInitialized) {
-    NimBLEDevice::getAdvertising()->start();
-  }
-  uiDirty = true;
+static void sendBleTx(const char *msg) {
+  if (!bleConnected || pTxCharacteristic == nullptr) return;
+  pTxCharacteristic->setValue(reinterpret_cast<const uint8_t *>(msg), strlen(msg));
+  pTxCharacteristic->notify();
 }
 
 static void runWifiScan() {
@@ -244,9 +203,7 @@ static void runWifiScan() {
   hackStatus = "SCANNING 2.4G...";
   uiDirty = true;
 
-  if (bleInitialized) {
-    NimBLEDevice::getAdvertising()->stop();
-  }
+  if (bleInitialized) NimBLEDevice::getAdvertising()->stop();
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
@@ -259,9 +216,7 @@ static void runWifiScan() {
   WiFi.scanDelete();
   WiFi.mode(WIFI_OFF);
 
-  if (bleInitialized) {
-    NimBLEDevice::getAdvertising()->start();
-  }
+  if (bleInitialized) NimBLEDevice::getAdvertising()->start();
   hackStatus = String("FOUND: ") + n + " APS";
   uiDirty = true;
 }
@@ -303,6 +258,50 @@ static void applySpoofIdentity() {
   uiDirty = true;
 }
 
+static void drawRadarCanvas() {
+  const int cx = 64;
+  const int cy = 66;
+  const int maxR = 36;
+
+  // Clear radar plot area only
+  gfx->fillRect(14, 24, 100, 82, PB_BG);
+
+  // Range rings & crosshairs
+  gfx->drawCircle(cx, cy, 12, PB_DIM);
+  gfx->drawCircle(cx, cy, 24, PB_DIM);
+  gfx->drawCircle(cx, cy, maxR, PB_MID);
+  gfx->drawFastHLine(cx - maxR, cy, maxR * 2, PB_DIM);
+  gfx->drawFastVLine(cx, cy - maxR, maxR * 2, PB_DIM);
+
+  // Plot blips from latest BLE/Wi-Fi scan results
+  for (size_t i = 0; i < scanResults.size(); i++) {
+    float norm = (float)(scanResults[i].rssi + 100) / 65.0f; // -100..-35 dBm
+    if (norm < 0.15f) norm = 0.15f;
+    if (norm > 1.0f) norm = 1.0f;
+    float r = (1.0f - norm) * (maxR - 4);
+    float ang = (float)i * 1.25f + 0.4f;
+    int bx = cx + (int)(cosf(ang) * r);
+    int by = cy + (int)(sinf(ang) * r);
+    uint16_t blipCol = (scanResults[i].rssi > -60) ? PB_AMBER : PB_BRIGHT;
+    gfx->fillCircle(bx, by, 2, blipCol);
+  }
+
+  // Sweeping beam
+  int sx = cx + (int)(cosf(radarAngle) * maxR);
+  int sy = cy + (int)(sinf(radarAngle) * maxR);
+  gfx->drawLine(cx, cy, sx, sy, PB_BRIGHT);
+  gfx->fillCircle(cx, cy, 2, PB_AMBER);
+
+  // Bottom waveform strip
+  for (int x = 16; x < 112; x += 2) {
+    int wy = 113 + (int)(sinf((float)x * 0.25f + radarAngle * 3.0f) * 3.0f);
+    gfx->drawPixel(x, wy, PB_MID);
+  }
+
+  radarAngle += 0.35f;
+  if (radarAngle > 6.28318f) radarAngle -= 6.28318f;
+}
+
 static String extractJsonField(const String &json, const char *key) {
   String pat = String("\"") + key + "\":\"";
   int s = json.indexOf(pat);
@@ -318,19 +317,32 @@ static void handleBlePacket(const String &raw) {
   line.trim();
   if (line.length() == 0) return;
 
-  if (line.equalsIgnoreCase("hello") && bleConnected && pTxCharacteristic) {
-    const char *reply = "hello;";
-    pTxCharacteristic->setValue(reinterpret_cast<const uint8_t *>(reply), strlen(reply));
-    pTxCharacteristic->notify();
+  if (line.equalsIgnoreCase("hello")) {
+    sendBleTx("hello;");
     return;
   }
 
+  // BLE time sync fallback: setTime(<epoch>)
   int tIdx = line.indexOf("setTime(");
   if (tIdx >= 0) {
     int eIdx = line.indexOf(")", tIdx);
     if (eIdx > tIdx) {
-      applyEpochTime((time_t)line.substring(tIdx + 8, eIdx).toDouble());
+      double epoch = line.substring(tIdx + 8, eIdx).toDouble();
+      applyEpochTime((time_t)epoch);
+      return;
     }
+  }
+
+  // Raw 10-13 digit Unix timestamp fallback
+  bool allDigits = line.length() >= 10 && line.length() <= 13;
+  for (size_t i = 0; allDigits && i < line.length(); i++) {
+    if (!isDigit(line[i])) allDigits = false;
+  }
+  if (allDigits) {
+    unsigned long long v = strtoull(line.c_str(), nullptr, 10);
+    if (v > 100000000000ULL) v /= 1000ULL;
+    applyEpochTime((time_t)v);
+    return;
   }
 
   if (line.indexOf("notify") >= 0 || line.indexOf("\"title\"") >= 0 || line.indexOf("\"body\"") >= 0) {
@@ -408,10 +420,22 @@ static void playBootAnimation() {
   delay(350);
 }
 
-static void renderUi() {
+static void renderUi(uint32_t now) {
   time_t nowSec = time(nullptr);
   struct tm *t = localtime(&nowSec);
   float vbat = readBatteryVolts();
+
+  if (uiMode == MODE_HACK_RUN && hackCursor == 3) {
+    if (uiDirty) {
+      drawPipFrame("RSSI RADAR");
+      uiDirty = false;
+    }
+    if (now - lastRadarMs >= 90) {
+      drawRadarCanvas();
+      lastRadarMs = now;
+    }
+    return;
+  }
 
   if (uiMode == MODE_WATCH) {
     if (!uiDirty && t->tm_min == cachedMin && t->tm_sec == cachedSec && fabsf(vbat - cachedVolts) < 0.05f) {
@@ -432,7 +456,7 @@ static void renderUi() {
     drawBatteryBar(78, vbat);
 
     char batBuf[24];
-    snprintf(batBuf, sizeof(batBuf), "%.2fV %d%% %s", vbat, batteryPercent(vbat), timeSynced ? "NTP" : "LOC");
+    snprintf(batBuf, sizeof(batBuf), "%.2fV %d%% %s", vbat, batteryPercent(vbat), timeSynced ? "BLE" : "LOC");
     drawCenteredText(94, 1, PB_AMBER, batBuf);
 
     drawCenteredText(111, 1, PB_MID, bleConnected ? "BLE:LINKED  CLK:MENU" : "BLE:SCAN    CLK:MENU");
@@ -458,11 +482,11 @@ static void renderUi() {
       }
     }
   } else if (uiMode == MODE_RADIO) {
-    drawPipFrame("WIFI / NTP");
-    drawCenteredText(32, 1, PB_BRIGHT, strlen(WIFI_SSID) ? WIFI_SSID : "SSID NOT SET");
+    drawPipFrame("BLE TIME/RF");
+    drawCenteredText(32, 1, PB_BRIGHT, bleConnected ? "BLE: LINKED" : "BLE: ADV");
     drawCenteredText(50, 1, PB_AMBER, hackStatus);
-    drawCenteredText(70, 1, PB_MID, timeSynced ? "CLOCK: SYNCED" : "CLOCK: UNSYNCED");
-    drawCenteredText(96, 1, PB_BRIGHT, "CLICK: SYNC NTP");
+    drawCenteredText(70, 1, PB_MID, timeSynced ? "CLOCK: SYNCED" : "SEND setTime(epoch)");
+    drawCenteredText(96, 1, PB_BRIGHT, "CLICK: REQ SYNC");
   } else if (uiMode == MODE_HACKS) {
     drawPipFrame("HACKS LAB");
     for (int i = 0; i < HACK_COUNT; i++) {
@@ -539,7 +563,7 @@ void setup() {
   playBootAnimation();
   setupBle();
   uiDirty = true;
-  renderUi();
+  renderUi(millis());
 }
 
 void loop() {
@@ -583,18 +607,19 @@ void loop() {
       else if (menuCursor == 3) uiMode = MODE_HACKS;
       else if (menuCursor == 4) uiMode = MODE_ALERT;
     } else if (uiMode == MODE_RADIO) {
-      syncNtpOverWifi();
+      sendBleTx("time_req;");
+      hackStatus = "SENT time_req";
     } else if (uiMode == MODE_HACKS) {
       uiMode = MODE_HACK_RUN;
-      scanResults.clear();
-      if (hackCursor == 0) runWifiScan();
-      else if (hackCursor == 1) runBleScan();
+      if (hackCursor == 0) { scanResults.clear(); runWifiScan(); }
+      else if (hackCursor == 1) { scanResults.clear(); runBleScan(); }
       else if (hackCursor == 2) applySpoofIdentity();
-      else if (hackCursor == 3) runBleScan();
+      else if (hackCursor == 3) { if (scanResults.empty()) runBleScan(); }
     } else if (uiMode == MODE_HACK_RUN) {
-      if (hackCursor == 0) runWifiScan();
-      else if (hackCursor == 1 || hackCursor == 3) runBleScan();
+      if (hackCursor == 0) { scanResults.clear(); runWifiScan(); }
+      else if (hackCursor == 1) { scanResults.clear(); runBleScan(); }
       else if (hackCursor == 2) applySpoofIdentity();
+      else if (hackCursor == 3) { scanResults.clear(); runBleScan(); }
     }
     uiDirty = true;
   }
@@ -612,8 +637,8 @@ void loop() {
     delay(500);
   }
 
-  if (now - lastTickMs >= 250) {
-    renderUi();
+  if (now - lastTickMs >= 90) {
+    renderUi(now);
     lastTickMs = now;
   }
   delay(10);
