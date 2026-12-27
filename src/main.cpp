@@ -1,21 +1,17 @@
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
-#include <esp_sleep.h>
 #include <esp_system.h>
-#include <Wire.h>
 
 // Display & hardware pins (Orion Watch working baseline)
-static constexpr int TFT_BL_PIN     = 36;
+static constexpr int TFT_BL_PIN     = 36; // Active-low backlight
 static constexpr int TFT_RST_PIN    = 17;
 static constexpr int TFT_DC_PIN     = 18;
 static constexpr int TFT_MOSI       = 19;
 static constexpr int TFT_SCK        = 20;
-static constexpr int POWEROFF_PIN   = 25;
 static constexpr int SIDE_BTN_PIN   = 13;
 
-// Schematic controls & telemetry
+// Controls & telemetry (POWEROFF / IO25 intentionally untouched for power test)
 static constexpr int BAT_ADC_PIN    = 12;
-static constexpr int USB_DET_PIN    = 14;
 static constexpr int JOG_LEFT_PIN   = 34;
 static constexpr int JOG_PUSH_PIN   = 35;
 
@@ -57,43 +53,25 @@ static bool menuNeedsRedraw = true;
 static bool watchNeedsFullClear = true;
 static esp_reset_reason_t lastResetReason;
 
-// Seeded from firmware compile time until RTC/BLE sync is wired
+// Seeded from compile time until RTC sync is wired
 static int baseHH = 0, baseMM = 0, baseSS = 0;
 
-#if defined(CONFIG_IDF_TARGET_ESP32S3)
-extern "C" float temperatureRead();
-#endif
-
 static void parseCompileTime() {
-  // __TIME__ format: "HH:MM:SS"
   const char *t = __TIME__;
   baseHH = (t[0] - '0') * 10 + (t[1] - '0');
   baseMM = (t[3] - '0') * 10 + (t[4] - '0');
   baseSS = (t[6] - '0') * 10 + (t[7] - '0');
 }
 
-static void setBacklight(bool on) {
+static void setBacklightPwm(uint8_t dutyActiveLow) {
+  // Active-low: 255 = OFF, 200 = dim, 120 = medium, 0 = full
   pinMode(TFT_BL_PIN, OUTPUT);
-  digitalWrite(TFT_BL_PIN, on ? LOW : HIGH);
-}
-
-static void powerOffWatch() {
-  Serial.println("DIONOS: POWER OFF");
-  setBacklight(false);
-  gfx->fillScreen(PIP_BG);
-  gfx->displayOff();
-
-  pinMode(POWEROFF_PIN, OUTPUT);
-  digitalWrite(POWEROFF_PIN, HIGH);
-  delay(200);
-
-  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(SIDE_BTN_PIN), 0);
-  esp_deep_sleep_start();
+  analogWrite(TFT_BL_PIN, dutyActiveLow);
 }
 
 static void rebootWatch() {
   Serial.println("DIONOS: REBOOT");
-  setBacklight(false);
+  setBacklightPwm(255);
   delay(120);
   ESP.restart();
 }
@@ -112,12 +90,12 @@ static int batteryPercent(float volts) {
 
 static const char *resetReasonShort(esp_reset_reason_t r) {
   switch (r) {
-    case ESP_RST_POWERON:  return "PWR";
-    case ESP_RST_SW:       return "SW";
-    case ESP_RST_PANIC:    return "PNC";
-    case ESP_RST_BROWNOUT: return "BRN";
-    case ESP_RST_DEEPSLEEP:return "SLP";
-    default:               return "OTH";
+    case ESP_RST_POWERON:   return "PWR";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PNC";
+    case ESP_RST_BROWNOUT:  return "BRN";
+    case ESP_RST_DEEPSLEEP: return "SLP";
+    default:                return "OTH";
   }
 }
 
@@ -221,7 +199,7 @@ static void drawWatchFace() {
   gfx->fillRect(5, 110, 118, 14, PIP_BG);
   gfx->setTextColor(PIP_AMBER, PIP_BG);
   gfx->setCursor(6, 113);
-  gfx->print("JOG:PWR  13:OFF");
+  gfx->print("BL:PWM  JOG:MENU");
 }
 
 static void drawPowerMenu() {
@@ -236,14 +214,13 @@ static void drawPowerMenu() {
   gfx->setCursor(24, 9);
   gfx->print("POWER MENU");
 
-  const char *items[3] = {
-    "POWER OFF",
+  const char *items[2] = {
     "REBOOT",
     "BACK TO HUD"
   };
 
-  for (int i = 0; i < 3; i++) {
-    int y = 34 + i * 24;
+  for (int i = 0; i < 2; i++) {
+    int y = 42 + i * 26;
     bool sel = (i == menuIndex);
     gfx->fillRect(10, y - 3, 108, 18, sel ? PIP_GREEN : PIP_BG);
     gfx->setTextColor(sel ? PIP_BG : PIP_GREEN, sel ? PIP_GREEN : PIP_BG);
@@ -253,12 +230,12 @@ static void drawPowerMenu() {
 
   gfx->setTextColor(PIP_DIM, PIP_BG);
   gfx->setCursor(10, 111);
-  gfx->print("JOG:CYC/OK 13:OFF");
+  gfx->print("IO25 SAFE MODE");
   menuNeedsRedraw = false;
 }
 
 void setup() {
-  // Lower CPU clock slightly to reduce peak battery current draw
+  // Lower CPU clock to reduce peak current draw on battery
   setCpuFrequencyMhz(160);
   lastResetReason = esp_reset_reason();
   parseCompileTime();
@@ -267,15 +244,14 @@ void setup() {
   delay(350);
   Serial.printf("DIONOS boot rst=%s\n", resetReasonShort(lastResetReason));
 
-  pinMode(POWEROFF_PIN, INPUT);
+  // Keep backlight off during display init
+  setBacklightPwm(255);
+
   pinMode(SIDE_BTN_PIN, INPUT_PULLUP);
   pinMode(JOG_LEFT_PIN, INPUT_PULLUP);
   pinMode(JOG_PUSH_PIN, INPUT_PULLUP);
-  pinMode(USB_DET_PIN, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
-
-  setBacklight(false);
 
   pinMode(TFT_RST_PIN, OUTPUT);
   digitalWrite(TFT_RST_PIN, LOW);
@@ -292,22 +268,17 @@ void setup() {
 
   bootStartMs = millis();
   drawBootScreen(0, true);
-  setBacklight(true);
+
+  // Soft ramp backlight up to ~25% brightness (active-low: 190) to avoid inrush trip
+  setBacklightPwm(235);
+  delay(40);
+  setBacklightPwm(215);
+  delay(40);
+  setBacklightPwm(190);
 }
 
 void loop() {
   uint32_t now = millis();
-
-  // Hold side button (IO13) = power off
-  static uint32_t sideHoldStart = 0;
-  if (digitalRead(SIDE_BTN_PIN) == LOW) {
-    if (sideHoldStart == 0) sideHoldStart = now;
-    if (now - sideHoldStart >= 1500) {
-      powerOffWatch();
-    }
-  } else {
-    sideHoldStart = 0;
-  }
 
   static bool prevJogPush = HIGH;
   bool curJogPush = digitalRead(JOG_PUSH_PIN);
@@ -316,55 +287,4 @@ void loop() {
 
   if (uiState == STATE_BOOT) {
     uint32_t elapsed = now - bootStartMs;
-    if (now - lastDrawMs >= 80) {
-      drawBootScreen(elapsed, false);
-      lastDrawMs = now;
-    }
-    if (elapsed >= 1900) {
-      uiState = STATE_WATCHFACE;
-      watchNeedsFullClear = true;
-    }
-    delay(20);
-    return;
-  }
-
-  if (uiState == STATE_WATCHFACE) {
-    if (jogPressed) {
-      uiState = STATE_MENU;
-      menuIndex = 0;
-      menuNeedsRedraw = true;
-      delay(180);
-      return;
-    }
-    if (now - lastDrawMs >= 400) {
-      drawWatchFace();
-      lastDrawMs = now;
-    }
-  } else if (uiState == STATE_MENU) {
-    if (jogPressed) {
-      if (menuIndex == 0) {
-        powerOffWatch();
-      } else if (menuIndex == 1) {
-        rebootWatch();
-      } else {
-        uiState = STATE_WATCHFACE;
-        watchNeedsFullClear = true;
-      }
-      delay(180);
-      return;
-    }
-
-    static uint32_t lastCycleMs = 0;
-    if (curJogPush == LOW && (now - lastCycleMs >= 650)) {
-      menuIndex = (menuIndex + 1) % 3;
-      menuNeedsRedraw = true;
-      lastCycleMs = now;
-    }
-
-    if (menuNeedsRedraw) {
-      drawPowerMenu();
-    }
-  }
-
-  delay(25);
-}
+    
