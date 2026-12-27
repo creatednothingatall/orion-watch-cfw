@@ -8,7 +8,7 @@ static constexpr int TFT_DC_PIN    = 18;
 static constexpr int TFT_MOSI      = 19;
 static constexpr int TFT_SCK       = 20;
 static constexpr int POWEROFF_PIN  = 25;
-static constexpr int SIDE_BTN_PIN  = 13; // Button near the display
+static constexpr int SIDE_BTN_PIN  = 13;
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(
   TFT_DC_PIN,
@@ -18,19 +18,21 @@ Arduino_DataBus *bus = new Arduino_ESP32SPI(
   GFX_NOT_DEFINED /* MISO */
 );
 
+// Explicit zero offsets help prevent stale GRAM window wrap
 Arduino_GFX *gfx = new Arduino_ST7735(
   bus,
   TFT_RST_PIN,
-  1 /* rotation: 1 to fix upside-down */,
+  1 /* rotation: swap to 3 if upside down */,
   true /* IPS */,
   128 /* width */,
-  128 /* height */
+  128 /* height */,
+  0, 0, 0, 0
 );
 
 void powerOffWatch() {
   Serial.println("PWR: shutting down");
   gfx->displayOff();
-  digitalWrite(TFT_BL_PIN, HIGH); // Active-low backlight OFF
+  digitalWrite(TFT_BL_PIN, HIGH); // Backlight OFF (active-low)
 
   pinMode(POWEROFF_PIN, OUTPUT);
   digitalWrite(POWEROFF_PIN, HIGH);
@@ -42,22 +44,29 @@ void powerOffWatch() {
 
 void setup() {
   Serial.begin(115200);
-  delay(400);
+  delay(500);
 
-  // Keep POWEROFF high-impedance until explicitly shutting down
   pinMode(POWEROFF_PIN, INPUT);
   pinMode(SIDE_BTN_PIN, INPUT_PULLUP);
 
-  // Stagger LCD reset before turning backlight on to curb initial current spike
+  // Hold backlight OFF during reset & GRAM clear so dips don't flash white
+  pinMode(TFT_BL_PIN, OUTPUT);
+  digitalWrite(TFT_BL_PIN, HIGH);
+
   pinMode(TFT_RST_PIN, OUTPUT);
   digitalWrite(TFT_RST_PIN, LOW);
-  delay(50);
+  delay(80);
   digitalWrite(TFT_RST_PIN, HIGH);
-  delay(150);
+  delay(180);
 
-  bool busOk = bus->begin(16000000);
-  bool gfxOk = gfx->begin(16000000);
+  bool busOk = bus->begin(12000000);
+  bool gfxOk = gfx->begin(12000000);
   Serial.printf("bus=%d gfx=%d\n", busOk, gfxOk);
+
+  // Reset vertical scroll pointer (0x37 = VSCSAD -> 0x0000) if supported by bus
+  uint8_t scrollZero[2] = {0x00, 0x00};
+  bus->sendCommand(0x37);
+  bus->sendData(scrollZero, sizeof(scrollZero));
 
   gfx->invertDisplay(true);
   gfx->fillScreen(0x0000);
@@ -69,9 +78,8 @@ void setup() {
   gfx->setTextSize(2);
   gfx->println("ORION OK");
 
-  delay(150);
-  pinMode(TFT_BL_PIN, OUTPUT);
-  digitalWrite(TFT_BL_PIN, LOW); // Active-low backlight ON after draw
+  delay(120);
+  digitalWrite(TFT_BL_PIN, LOW); // Backlight ON after draw
 }
 
 void loop() {
