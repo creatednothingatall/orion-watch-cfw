@@ -109,6 +109,8 @@ static const char *const RF_ITEMS[] = {
 };
 static constexpr int RF_COUNT = sizeof(RF_ITEMS) / sizeof(RF_ITEMS[0]);
 
+static constexpr int OPT_COUNT = 6;
+
 static const uint8_t BRIGHT_PCTS[] = {25, 50, 75, 100};
 static constexpr int BRIGHT_COUNT = sizeof(BRIGHT_PCTS) / sizeof(BRIGHT_PCTS[0]);
 
@@ -156,6 +158,7 @@ static int alarmFiredDay = -1;
 static bool ringingActive = false;
 static bool ringingDrawn = false;
 static String ringingLabel = "";
+static uint32_t ringingPulseEndMs = 0;
 static uint32_t nextRingPulseMs = 0;
 
 struct ScanEntry {
@@ -358,12 +361,14 @@ static void applyBacklightSolid(bool on) {
   screenSleeping = !on;
 }
 
-static void wakeAndTouch(uint32_t now) {
+static bool wakeAndTouch(uint32_t now) {
   lastActivityMs = now;
   if (screenSleeping) {
     applyBacklightSolid(true);
     uiDirty = true;
+    return true;
   }
+  return false;
 }
 
 static void shutdownHardware() {
@@ -791,7 +796,7 @@ static void playBootAnimation() {
   gfx->fillScreen(PB_BG);
   gfx->drawRoundRect(2, 2, 124, 124, 6, PB_BRIGHT);
   drawCenteredText(20, 2, PB_BRIGHT, "DIONOS");
-  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.6.2");
+  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.6.5");
   gfx->drawRect(11, 74, 106, 12, PB_MID);
 
   // ~6s smooth progress + ~1s hold = ~7 seconds total
@@ -810,6 +815,25 @@ static void playBootAnimation() {
   delay(940);
 }
 
+static void startRingingBuzz(uint32_t now, const char *label) {
+  ringingActive = true;
+  ringingDrawn = false;
+  ringingLabel = label;
+  ringingPulseEndMs = now + 7000UL;
+  nextRingPulseMs = now;
+  wakeAndTouch(now);
+  uiDirty = true;
+}
+
+static void stopRingingBuzz() {
+  ringingActive = false;
+  ringingDrawn = false;
+  ringingPulseEndMs = 0;
+  digitalWrite(VIBRO_PIN, LOW);
+  vibroOffMs = 0;
+  uiDirty = true;
+}
+
 static void updateClocksAndAlarms(uint32_t now) {
   if (timerRunning) {
     uint32_t delta = now - timerLastMs;
@@ -817,13 +841,8 @@ static void updateClocksAndAlarms(uint32_t now) {
     if (delta >= timerRemainMs) {
       timerRemainMs = 0;
       timerRunning = false;
-      ringingActive = true;
-      ringingDrawn = false;
-      ringingLabel = "TIMER DONE";
-      nextRingPulseMs = now;
       pushAlert("TIMER", "Countdown complete");
-      wakeAndTouch(now);
-      uiDirty = true;
+      startRingingBuzz(now, "TIMER DONE");
     } else {
       timerRemainMs -= delta;
     }
@@ -845,20 +864,20 @@ static void updateClocksAndAlarms(uint32_t now) {
       int yday = t->tm_yday;
       if (t->tm_hour == alarmHour && t->tm_min == alarmMin && alarmFiredDay != yday) {
         alarmFiredDay = yday;
-        ringingActive = true;
-        ringingDrawn = false;
-        ringingLabel = "ALARM";
-        nextRingPulseMs = now;
         pushAlert("ALARM", "Wake buzz");
-        wakeAndTouch(now);
-        uiDirty = true;
+        startRingingBuzz(now, "ALARM");
       }
     }
   }
 
-  if (ringingActive && (int32_t)(now - nextRingPulseMs) >= 0) {
-    pulseVibro(220);
-    nextRingPulseMs = now + 900;
+  if (ringingActive) {
+    if ((int32_t)(now - ringingPulseEndMs) >= 0) {
+      stopRingingBuzz();
+    } else if (vibEnabled && (int32_t)(now - nextRingPulseMs) >= 0) {
+      digitalWrite(VIBRO_PIN, HIGH);
+      vibroOffMs = now + 220;
+      nextRingPulseMs = now + 500;
+    }
   }
 }
 
@@ -1046,7 +1065,7 @@ static void renderUi(uint32_t now) {
   }
 
   if (uiMode == MODE_OPTIONS) {
-    int stateKey = (autoNtpOnBoot ? 1 : 0) | (vibEnabled ? 2 : 0);
+    int stateKey = (autoNtpOnBoot ? 1 : 0) | (vibEnabled ? 2 : 0) | (autoOffIdx << 2);
     bool entering = uiDirty || (cachedMode != MODE_OPTIONS) || (stateKey != cachedListStateKey);
     if (entering) {
       drawPipFrame("OPTIONS");
@@ -1054,17 +1073,18 @@ static void renderUi(uint32_t now) {
       cachedListStateKey = stateKey;
     }
     if (entering || optCursor != cachedListCursor) {
-      String lines[5] = {
+      String lines[OPT_COUNT] = {
         "WIFI SETUP",
         autoNtpOnBoot ? "AUTO NTP: ON" : "AUTO NTP: OFF",
         String("VIB: ") + (vibEnabled ? "ON" : "OFF"),
+        String("SLEEP: ") + AUTO_OFF_LABELS[autoOffIdx],
         "REBOOT WATCH",
-        "SLEEP (NO LATCH)"
+        "SLEEP NOW"
       };
-      for (int i = 0; i < 5; i++) {
-        int y = 27 + i * 16;
+      for (int i = 0; i < OPT_COUNT; i++) {
+        int y = 24 + i * 16;
         bool sel = (i == optCursor);
-        uint16_t col = (i == 4) ? PB_WARN : (sel ? PB_AMBER : PB_BRIGHT);
+        uint16_t col = (i == 5) ? PB_WARN : (sel ? PB_AMBER : PB_BRIGHT);
         drawMenuRow(y, 13, col, sel ? (String("> ") + lines[i] + " <") : lines[i], sel);
       }
       cachedListCursor = optCursor;
@@ -1325,16 +1345,13 @@ void loop() {
 
   bool isRep = false;
   if (pollBtnRepeat(btnLeft, now, isRep)) {
-    wakeAndTouch(now);
+    bool wasSleeping = wakeAndTouch(now);
     if (ringingActive) {
-      ringingActive = false;
-      ringingDrawn = false;
-      digitalWrite(VIBRO_PIN, LOW);
-      uiDirty = true;
-    } else {
+      stopRingingBuzz();
+    } else if (!wasSleeping) {
       if (!isRep) pulseVibro(20);
-      if (uiMode == MODE_MENU) menuCursor = (menuCursor + MENU_COUNT - 1) % MENU_COUNT;
-      else if (uiMode == MODE_CLOCKS) clockCursor = (clockCursor + CLOCK_COUNT - 1) % CLOCK_COUNT;
+      if (uiMode == MODE_MENU) menuCursor = (menuCursor + 1) % MENU_COUNT;
+      else if (uiMode == MODE_CLOCKS) clockCursor = (clockCursor + 1) % CLOCK_COUNT;
       else if (uiMode == MODE_TIMER && !timerRunning) {
         timerSetMin = max(1, timerSetMin - (isRep ? 5 : 1));
         timerRemainMs = (uint32_t)timerSetMin * 60UL * 1000UL;
@@ -1344,14 +1361,14 @@ void loop() {
         swLapMs = 0;
       } else if (uiMode == MODE_ALARM) {
         adjustAlarmMinutes(isRep ? -60 : -15);
-      } else if (uiMode == MODE_RF_MENU) rfCursor = (rfCursor + RF_COUNT - 1) % RF_COUNT;
-      else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 4) % 5;
+      } else if (uiMode == MODE_RF_MENU) rfCursor = (rfCursor + 1) % RF_COUNT;
+      else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 1) % OPT_COUNT;
       else if (uiMode == MODE_TIME) trimClockHours(-1);
       else if (uiMode == MODE_WIFI_PICK && !scanResults.empty()) {
-        wifiPickCursor = (wifiPickCursor + (int)scanResults.size() - 1) % (int)scanResults.size();
+        wifiPickCursor = (wifiPickCursor + 1) % (int)scanResults.size();
       } else if (uiMode == MODE_WIFI_PASS) {
         passCursor = (passCursor + PASS_OPT_TOTAL - 1) % PASS_OPT_TOTAL;
-      } else if (!isRep) {
+      } else if (!isRep && uiMode != MODE_TIMER && uiMode != MODE_STOPWATCH) {
         uiMode = MODE_MENU;
       }
       uiDirty = true;
@@ -1359,16 +1376,13 @@ void loop() {
   }
 
   if (pollBtnRepeat(btnRight, now, isRep)) {
-    wakeAndTouch(now);
+    bool wasSleeping = wakeAndTouch(now);
     if (ringingActive) {
-      ringingActive = false;
-      ringingDrawn = false;
-      digitalWrite(VIBRO_PIN, LOW);
-      uiDirty = true;
-    } else {
+      stopRingingBuzz();
+    } else if (!wasSleeping) {
       if (!isRep) pulseVibro(20);
-      if (uiMode == MODE_MENU) menuCursor = (menuCursor + 1) % MENU_COUNT;
-      else if (uiMode == MODE_CLOCKS) clockCursor = (clockCursor + 1) % CLOCK_COUNT;
+      if (uiMode == MODE_MENU) menuCursor = (menuCursor + MENU_COUNT - 1) % MENU_COUNT;
+      else if (uiMode == MODE_CLOCKS) clockCursor = (clockCursor + CLOCK_COUNT - 1) % CLOCK_COUNT;
       else if (uiMode == MODE_TIMER && !timerRunning) {
         timerSetMin = min(180, timerSetMin + (isRep ? 5 : 1));
         timerRemainMs = (uint32_t)timerSetMin * 60UL * 1000UL;
@@ -1378,14 +1392,14 @@ void loop() {
         swLapMs = 0;
       } else if (uiMode == MODE_ALARM) {
         adjustAlarmMinutes(isRep ? 60 : 15);
-      } else if (uiMode == MODE_RF_MENU) rfCursor = (rfCursor + 1) % RF_COUNT;
-      else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 1) % 5;
+      } else if (uiMode == MODE_RF_MENU) rfCursor = (rfCursor + RF_COUNT - 1) % RF_COUNT;
+      else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + OPT_COUNT - 1) % OPT_COUNT;
       else if (uiMode == MODE_TIME) trimClockHours(1);
       else if (uiMode == MODE_WIFI_PICK && !scanResults.empty()) {
-        wifiPickCursor = (wifiPickCursor + 1) % (int)scanResults.size();
+        wifiPickCursor = (wifiPickCursor + (int)scanResults.size() - 1) % (int)scanResults.size();
       } else if (uiMode == MODE_WIFI_PASS) {
         passCursor = (passCursor + 1) % PASS_OPT_TOTAL;
-      } else if (!isRep) {
+      } else if (!isRep && uiMode != MODE_TIMER && uiMode != MODE_STOPWATCH) {
         uiMode = MODE_RF_MENU;
       }
       uiDirty = true;
@@ -1393,13 +1407,10 @@ void loop() {
   }
 
   if (pollBtnEdge(btnPush, now)) {
-    wakeAndTouch(now);
+    bool wasSleeping = wakeAndTouch(now);
     if (ringingActive) {
-      ringingActive = false;
-      ringingDrawn = false;
-      digitalWrite(VIBRO_PIN, LOW);
-      uiDirty = true;
-    } else {
+      stopRingingBuzz();
+    } else if (!wasSleeping) {
       pulseVibro(30);
       if (uiMode == MODE_WATCH) {
         uiMode = MODE_MENU;
@@ -1482,10 +1493,13 @@ void loop() {
           savePrefs();
           pulseVibro(45);
         } else if (optCursor == 3) {
+          autoOffIdx = (autoOffIdx + 1) % AUTO_OFF_COUNT;
+          savePrefs();
+        } else if (optCursor == 4) {
           pulseVibro(60);
           delay(80);
           ESP.restart();
-        } else if (optCursor == 4) {
+        } else if (optCursor == 5) {
           shutdownHardware();
         }
       }
@@ -1494,13 +1508,10 @@ void loop() {
   }
 
   if (pollBtnEdge(btnBack, now)) {
-    wakeAndTouch(now);
+    bool wasSleeping = wakeAndTouch(now);
     if (ringingActive) {
-      ringingActive = false;
-      ringingDrawn = false;
-      digitalWrite(VIBRO_PIN, LOW);
-      uiDirty = true;
-    } else {
+      stopRingingBuzz();
+    } else if (!wasSleeping) {
       pulseVibro(20);
       if (uiMode == MODE_TIMER && !timerRunning && timerRemainMs != (uint32_t)timerSetMin * 60UL * 1000UL) {
         timerRemainMs = (uint32_t)timerSetMin * 60UL * 1000UL;
