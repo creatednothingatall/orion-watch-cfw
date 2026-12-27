@@ -39,6 +39,8 @@ static bool timeSynced = false;
 
 static String rxBuffer = "";
 static String lastRxText = "NONE";
+static String lastRxHex  = "";
+static uint32_t rxCount  = 0;
 static String lastNotifTitle = "NO ALERTS";
 static String lastNotifBody  = "";
 static uint32_t notifAlertUntil = 0;
@@ -55,6 +57,17 @@ static void setBacklight(bool on) {
 
 static float readBatteryVolts() {
   return (analogReadMilliVolts(BAT_ADC_PIN) / 1000.0f) * 2.0f;
+}
+
+static String bytesToHex(const uint8_t *data, size_t len) {
+  static const char *hex = "0123456789ABCDEF";
+  String out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; i++) {
+    out += hex[(data[i] >> 4) & 0x0F];
+    out += hex[data[i] & 0x0F];
+  }
+  return out;
 }
 
 static void sendBleTx(const char *msg) {
@@ -84,6 +97,15 @@ static void applyEpochTime(time_t epochSec) {
   Serial.printf("BLE TIME SYNCED: %lu\n", (unsigned long)epochSec);
 }
 
+static void triggerNotification(const String &title, const String &body) {
+  lastNotifTitle = title.length() ? title : "ALERT";
+  lastNotifBody  = body;
+  notifAlertUntil = millis() + 8000;
+  screenIdx = 2;
+  chromeDirty = true;
+  lastPageMs = millis();
+}
+
 static void handleBlePacket(const String &raw) {
   String line = raw;
   line.trim();
@@ -92,8 +114,13 @@ static void handleBlePacket(const String &raw) {
   lastRxText = line;
   Serial.printf("BLE CMD: %s\n", line.c_str());
 
+  // CircuitMess Connect handshake discovered from 68656C6C6F3B ("hello;")
   if (line.equalsIgnoreCase("hello")) {
     sendBleTx("hello;");
+    return;
+  }
+  if (line.equals("1")) {
+    sendBleTx("1;");
     return;
   }
   if (line.startsWith("ver") || line.indexOf("version") >= 0) {
@@ -101,6 +128,7 @@ static void handleBlePacket(const String &raw) {
     return;
   }
 
+  // Gadgetbridge / Bangle-style setTime(<epoch>)
   int tIdx = line.indexOf("setTime(");
   if (tIdx >= 0) {
     int endIdx = line.indexOf(")", tIdx);
@@ -110,6 +138,7 @@ static void handleBlePacket(const String &raw) {
     }
   }
 
+  // Raw 10-digit Unix timestamp fallback
   bool allDigits = line.length() >= 10 && line.length() <= 13;
   for (size_t i = 0; allDigits && i < line.length(); i++) {
     if (!isDigit(line[i])) allDigits = false;
@@ -120,17 +149,27 @@ static void handleBlePacket(const String &raw) {
     applyEpochTime((time_t)v);
   }
 
+  // JSON notification payload
   if (line.indexOf("notify") >= 0 || line.indexOf("\"title\"") >= 0 || line.indexOf("\"body\"") >= 0) {
     String title = extractJsonField(line, "title");
     String body  = extractJsonField(line, "body");
     if (title.length() == 0) title = extractJsonField(line, "src");
     if (title.length() > 0 || body.length() > 0) {
-      lastNotifTitle = title.length() ? title : "ALERT";
-      lastNotifBody  = body;
-      notifAlertUntil = millis() + 8000;
-      screenIdx = 2;
-      chromeDirty = true;
-      lastPageMs = millis();
+      triggerNotification(title, body);
+      return;
+    }
+  }
+
+  // Pipe / colon / CSV alert fallbacks
+  if (line.startsWith("notif") || line.startsWith("alert") || line.startsWith("msg")) {
+    int sep = line.indexOf(':');
+    if (sep < 0) sep = line.indexOf('|');
+    String rest = (sep >= 0) ? line.substring(sep + 1) : line;
+    int bar = rest.indexOf('|');
+    if (bar >= 0) {
+      triggerNotification(rest.substring(0, bar), rest.substring(bar + 1));
+    } else {
+      triggerNotification("ALERT", rest);
     }
   }
 }
@@ -156,6 +195,10 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
     (void)connInfo;
     NimBLEAttValue val = pCharacteristic->getValue();
     if (val.size() == 0) return;
+
+    rxCount++;
+    lastRxHex = bytesToHex(val.data(), val.size());
+    Serial.printf("BLE HEX #%lu (%u): %s\n", (unsigned long)rxCount, (unsigned)val.size(), lastRxHex.c_str());
 
     String chunk(reinterpret_cast<const char *>(val.data()), val.size());
     Serial.printf("BLE CHUNK (%u): %s\n", (unsigned)chunk.length(), chunk.c_str());
@@ -198,7 +241,7 @@ static void setupBle() {
   );
   pRxCharacteristic->setCallbacks(new RxCallbacks());
 
-  pServer->start();
+  pService->start();
 
   NimBLEAdvertisementData advData;
   advData.setName("CircuitMess Orion Watch");
@@ -247,14 +290,14 @@ static void drawPage() {
   } else if (screenIdx == 1) {
     gfx->setTextSize(1);
     gfx->setTextColor(PIP_GREEN, PIP_BG);
-    gfx->setCursor(8, 32);
+    gfx->setCursor(8, 28);
     gfx->printf("BLE : %s", bleConnected ? "LINKED" : "PAIRING");
-    gfx->setCursor(8, 48);
-    gfx->printf("HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
-    gfx->setCursor(8, 64);
-    gfx->print("RX  : ");
-    gfx->setCursor(8, 78);
-    gfx->print(lastRxText.substring(0, 18));
+    gfx->setCursor(8, 42);
+    gfx->printf("RX# : %lu", (unsigned long)rxCount);
+    gfx->setCursor(8, 56);
+    gfx->printf("TXT : %s", lastRxText.substring(0, 12).c_str());
+    gfx->setCursor(8, 72);
+    gfx->printf("HEX : %s", lastRxHex.length() ? lastRxHex.substring(0, 12).c_str() : "NONE");
   } else {
     gfx->setTextSize(1);
     gfx->setTextColor(PIP_AMBER, PIP_BG);
