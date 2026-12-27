@@ -190,7 +190,6 @@ static int bcd2bin(uint8_t val) {
 }
 
 static void applyUkTimezone() {
-  // Automatic GMT/BST rule for the UK
   setenv("TZ", "GMT0BST,M3.5.0/1,M10.5.0", 1);
   tzset();
 }
@@ -305,7 +304,6 @@ static void wakeAndTouch(uint32_t now) {
 }
 
 static void shutdownHardware() {
-  // BTN_PWR_OFF latch intentionally disabled for safety
   pulseVibro(80);
   delay(100);
   digitalWrite(VIBRO_PIN, LOW);
@@ -480,7 +478,7 @@ static void runWifiScan() {
   lastWifiCount = (n > 0) ? n : 0;
   for (int i = 0; i < n && i < 12; i++) {
     String ssid = WiFi.SSID(i);
-    if (ssid.length() == 0) continue; // skip hidden for picker clarity
+    if (ssid.length() == 0) continue;
     scanResults.push_back({ssid.substring(0, 12), ssid, WiFi.RSSI(i)});
   }
   WiFi.scanDelete();
@@ -813,4 +811,267 @@ static void renderUi(uint32_t now) {
     else if (PASS_CHARS[passCursor] == ' ') tok = "[SPACE]";
     else tok = String("[ ") + PASS_CHARS[passCursor] + " ]";
 
-    drawCenteredText(68
+    drawCenteredText(68, 2, PB_AMBER, tok);
+    drawCenteredText(94, 1, PB_BRIGHT, "L/R:CHAR CLK:ADD");
+    drawCenteredText(109, 1, PB_MID, "BACK:CANCEL");
+  } else if (uiMode == MODE_SYS) {
+    drawPipFrame("SYS INFO");
+    char b1[24], b2[24], b3[24], b4[24];
+    snprintf(b1, sizeof(b1), "BAT: %d%% %.2fV", batteryPercent(vbat), vbat);
+    snprintf(b2, sizeof(b2), "ADC12: %lu mV", (unsigned long)batMv);
+    snprintf(b3, sizeof(b3), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
+    snprintf(b4, sizeof(b4), "RTC:%s P21:OFF", rtcOk ? "OK" : "NO");
+    drawCenteredText(27, 1, PB_AMBER, b1);
+    drawCenteredText(45, 1, PB_BRIGHT, b2);
+    drawCenteredText(63, 1, PB_MID, b3);
+    drawCenteredText(81, 1, PB_BRIGHT, b4);
+    drawCenteredText(106, 1, PB_MID, "BACK: STAT");
+  } else if (uiMode == MODE_RF_MENU) {
+    drawPipFrame("RF TOOLS");
+    for (int i = 0; i < RF_COUNT; i++) {
+      int y = 30 + i * 19;
+      if (i == rfCursor) {
+        gfx->fillRect(10, y - 2, 108, 14, PB_DIM);
+        drawCenteredText(y, 1, PB_AMBER, String("[") + RF_ITEMS[i] + "]");
+      } else {
+        drawCenteredText(y, 1, PB_BRIGHT, RF_ITEMS[i]);
+      }
+    }
+  } else if (uiMode == MODE_RF_RUN) {
+    drawPipFrame(RF_ITEMS[rfCursor]);
+    drawCenteredText(25, 1, PB_AMBER, rfStatus);
+    if (rfCursor == 3) {
+      char s1[24], s2[24];
+      snprintf(s1, sizeof(s1), "LAST WIFI: %d", lastWifiCount);
+      snprintf(s2, sizeof(s2), "LAST BLE : %d", lastBleCount);
+      drawCenteredText(48, 1, PB_BRIGHT, s1);
+      drawCenteredText(66, 1, PB_MID, s2);
+      drawCenteredText(86, 1, PB_BRIGHT, "CLK: BLE SCAN");
+    } else if (scanResults.empty()) {
+      drawCenteredText(58, 1, PB_MID, "CLICK TO EXECUTE");
+    } else {
+      size_t shown = scanResults.size() > 5 ? 5 : scanResults.size();
+      for (size_t i = 0; i < shown; i++) {
+        String line = scanResults[i].label + " " + String(scanResults[i].rssi);
+        drawCenteredText(42 + (int)i * 13, 1, PB_BRIGHT, line);
+      }
+    }
+    drawCenteredText(112, 1, PB_MID, "BACK: RETURN");
+  } else if (uiMode == MODE_ALERTS) {
+    drawPipFrame("ALERT LOG");
+    for (int i = 0; i < 3; i++) {
+      int y = 28 + i * 26;
+      drawCenteredText(y, 1, (i == 0) ? PB_AMBER : PB_MID, alerts[i].title.substring(0, 18));
+      drawCenteredText(y + 11, 1, PB_BRIGHT, alerts[i].body.substring(0, 18));
+    }
+  } else if (uiMode == MODE_OPTIONS) {
+    drawPipFrame("OPTIONS");
+    String lines[5] = {
+      String("VIB: ") + (vibEnabled ? "ON" : "OFF"),
+      String("DIM: ") + BRIGHT_PCTS[brightnessIdx] + "%",
+      String("AUTO: ") + AUTO_OFF_LABELS[autoOffIdx],
+      "REBOOT WATCH",
+      "SLEEP (NO LATCH)"
+    };
+    for (int i = 0; i < 5; i++) {
+      int y = 27 + i * 16;
+      uint16_t col = (i == 4) ? PB_WARN : ((i == optCursor) ? PB_AMBER : PB_BRIGHT);
+      if (i == optCursor) {
+        gfx->fillRect(10, y - 2, 108, 13, PB_DIM);
+        drawCenteredText(y, 1, col, String("> ") + lines[i] + " <");
+      } else {
+        drawCenteredText(y, 1, col, lines[i]);
+      }
+    }
+  }
+
+  cachedMode = uiMode;
+  uiDirty = false;
+}
+
+static bool pollBtnEdge(BtnState &b, uint32_t now) {
+  bool raw = (digitalRead(b.pin) == HIGH);
+  if (raw != b.lastRaw) {
+    b.lastRaw = raw;
+    b.lastChangeMs = now;
+  }
+  if ((now - b.lastChangeMs) >= 60 && raw != b.stable) {
+    b.stable = raw;
+    if (b.stable) {
+      b.pressedAtMs = now;
+      return true;
+    }
+  }
+  return false;
+}
+
+void setup() {
+  pinMode(VIBRO_PIN, OUTPUT);
+  digitalWrite(VIBRO_PIN, LOW);
+
+  pinMode(LEVER_LEFT,  INPUT_PULLDOWN);
+  pinMode(LEVER_RIGHT, INPUT_PULLDOWN);
+  pinMode(LEVER_PUSH,  INPUT_PULLDOWN);
+  pinMode(BTN_BACK_PIN, INPUT_PULLDOWN);
+
+  Serial.begin(115200);
+  analogReadResolution(12);
+  analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+
+  loadPrefs();
+  applyUkTimezone();
+  applyBacklightSolid(false);
+
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  readRtcToSystemTime();
+
+  pinMode(TFT_RST_PIN, OUTPUT);
+  digitalWrite(TFT_RST_PIN, LOW);
+  delay(120);
+  digitalWrite(TFT_RST_PIN, HIGH);
+  delay(240);
+
+  bus->begin(8000000);
+  gfx->begin(8000000);
+  gfx->displayOn();
+  gfx->invertDisplay(true);
+
+  playBootAnimation();
+  setupBle();
+
+  if (autoNtpOnBoot && savedSsid.length() > 0) {
+    syncNtpOverWifi(savedSsid, savedPass, true);
+  }
+
+  lastActivityMs = millis();
+  uiDirty = true;
+  renderUi(millis());
+}
+
+void loop() {
+  uint32_t now = millis();
+
+  if (vibroOffMs != 0 && (int32_t)(now - vibroOffMs) >= 0) {
+    digitalWrite(VIBRO_PIN, LOW);
+    vibroOffMs = 0;
+  }
+
+  uint32_t timeout = AUTO_OFF_MS[autoOffIdx];
+  if (!screenSleeping && timeout > 0 && (now - lastActivityMs >= timeout)) {
+    applyBacklightSolid(false);
+  }
+
+  if (pollBtnEdge(btnLeft, now)) {
+    wakeAndTouch(now);
+    pulseVibro(20);
+    if (uiMode == MODE_MENU) menuCursor = (menuCursor + MENU_COUNT - 1) % MENU_COUNT;
+    else if (uiMode == MODE_RF_MENU) rfCursor = (rfCursor + RF_COUNT - 1) % RF_COUNT;
+    else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 4) % 5;
+    else if (uiMode == MODE_TIME) { autoNtpOnBoot = !autoNtpOnBoot; savePrefs(); }
+    else if (uiMode == MODE_WIFI_PICK && !scanResults.empty()) {
+      wifiPickCursor = (wifiPickCursor + (int)scanResults.size() - 1) % (int)scanResults.size();
+    } else if (uiMode == MODE_WIFI_PASS) {
+      passCursor = (passCursor + PASS_OPT_TOTAL - 1) % PASS_OPT_TOTAL;
+    } else uiMode = MODE_MENU;
+    uiDirty = true;
+  }
+
+  if (pollBtnEdge(btnRight, now)) {
+    wakeAndTouch(now);
+    pulseVibro(20);
+    if (uiMode == MODE_MENU) menuCursor = (menuCursor + 1) % MENU_COUNT;
+    else if (uiMode == MODE_RF_MENU) rfCursor = (rfCursor + 1) % RF_COUNT;
+    else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 1) % 5;
+    else if (uiMode == MODE_TIME) {
+      drawPipFrame("SCANNING WIFI");
+      drawCenteredText(56, 1, PB_BRIGHT, "PLEASE WAIT...");
+      runWifiScan();
+      wifiPickCursor = 0;
+      uiMode = MODE_WIFI_PICK;
+    } else if (uiMode == MODE_WIFI_PICK && !scanResults.empty()) {
+      wifiPickCursor = (wifiPickCursor + 1) % (int)scanResults.size();
+    } else if (uiMode == MODE_WIFI_PASS) {
+      passCursor = (passCursor + 1) % PASS_OPT_TOTAL;
+    } else uiMode = MODE_RF_MENU;
+    uiDirty = true;
+  }
+
+  if (pollBtnEdge(btnPush, now)) {
+    wakeAndTouch(now);
+    pulseVibro(30);
+    if (uiMode == MODE_WATCH) {
+      uiMode = MODE_MENU;
+    } else if (uiMode == MODE_MENU) {
+      if (menuCursor == 0) uiMode = MODE_WATCH;
+      else if (menuCursor == 1) uiMode = MODE_TIME;
+      else if (menuCursor == 2) uiMode = MODE_SYS;
+      else if (menuCursor == 3) uiMode = MODE_RF_MENU;
+      else if (menuCursor == 4) uiMode = MODE_ALERTS;
+      else if (menuCursor == 5) uiMode = MODE_OPTIONS;
+    } else if (uiMode == MODE_TIME) {
+      if (savedSsid.length() > 0) {
+        syncNtpOverWifi(savedSsid, savedPass, true);
+      } else {
+        drawPipFrame("SCANNING WIFI");
+        drawCenteredText(56, 1, PB_BRIGHT, "PLEASE WAIT...");
+        runWifiScan();
+        wifiPickCursor = 0;
+        uiMode = MODE_WIFI_PICK;
+      }
+    } else if (uiMode == MODE_WIFI_PICK && !scanResults.empty()) {
+      selectedSsid = scanResults[wifiPickCursor].fullSsid;
+      enteredPass = "";
+      passCursor = 0;
+      uiMode = MODE_WIFI_PASS;
+    } else if (uiMode == MODE_WIFI_PASS) {
+      if (passCursor == PASS_OPT_DEL) {
+        if (enteredPass.length() > 0) enteredPass.remove(enteredPass.length() - 1);
+      } else if (passCursor == PASS_OPT_OK) {
+        savedSsid = selectedSsid;
+        savedPass = enteredPass;
+        savePrefs();
+        syncNtpOverWifi(savedSsid, savedPass, true);
+        uiMode = MODE_TIME;
+      } else {
+        enteredPass += PASS_CHARS[passCursor];
+      }
+    } else if (uiMode == MODE_RF_MENU) {
+      uiMode = MODE_RF_RUN;
+      if (rfCursor == 0) { scanResults.clear(); runWifiScan(); }
+      else if (rfCursor == 1) { scanResults.clear(); runBleScan(); }
+      else if (rfCursor == 2 && scanResults.empty()) runBleScan();
+      else if (rfCursor == 3) rfStatus = "LAST COUNTS";
+    } else if (uiMode == MODE_RF_RUN) {
+      if (rfCursor == 0) { scanResults.clear(); runWifiScan(); }
+      else if (rfCursor == 1 || rfCursor == 2 || rfCursor == 3) { scanResults.clear(); runBleScan(); }
+    } else if (uiMode == MODE_OPTIONS) {
+      if (optCursor == 0) { vibEnabled = !vibEnabled; savePrefs(); pulseVibro(45); }
+      else if (optCursor == 1) { brightnessIdx = (brightnessIdx + 1) % BRIGHT_COUNT; savePrefs(); applyBacklightSolid(true); }
+      else if (optCursor == 2) { autoOffIdx = (autoOffIdx + 1) % AUTO_OFF_COUNT; savePrefs(); }
+      else if (optCursor == 3) { pulseVibro(60); delay(80); ESP.restart(); }
+      else if (optCursor == 4) { shutdownHardware(); }
+    }
+    uiDirty = true;
+  }
+
+  if (pollBtnEdge(btnBack, now)) {
+    wakeAndTouch(now);
+    pulseVibro(20);
+    if (uiMode == MODE_WIFI_PASS) uiMode = MODE_WIFI_PICK;
+    else if (uiMode == MODE_WIFI_PICK) uiMode = MODE_TIME;
+    else if (uiMode == MODE_RF_RUN) uiMode = MODE_RF_MENU;
+    else if (uiMode != MODE_WATCH) uiMode = MODE_WATCH;
+    else uiMode = MODE_MENU;
+    uiDirty = true;
+  }
+
+  if (btnBack.stable && (now - btnBack.pressedAtMs >= 1500)) {
+    shutdownHardware();
+  }
+
+  if (now - lastTickMs >= 90) {
+    renderUi(now);
+    lastTickMs = now;
+  }
+  delay(10);
+}
