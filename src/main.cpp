@@ -31,7 +31,7 @@ Arduino_DataBus *bus = new Arduino_ESP32SPI(
   GFX_NOT_DEFINED
 );
 
-Arduino_GFX *gfx = new Arduino_ST7735(
+Arduino_GFX *panel = new Arduino_ST7735(
   bus,
   TFT_RST_PIN,
   1,     // Upright baseline
@@ -40,6 +40,9 @@ Arduino_GFX *gfx = new Arduino_ST7735(
   128,
   0, 0, 0, 0
 );
+
+// Offscreen 128x128 RGB565 framebuffer so partial draws never clip or leave strips
+Arduino_Canvas *fb = new Arduino_Canvas(128, 128, panel, 0, 0);
 
 enum UiState {
   STATE_BOOT,
@@ -52,7 +55,6 @@ static uint32_t bootStartMs = 0;
 static uint32_t lastDrawMs = 0;
 static int menuIndex = 0; // 0 = Power Off, 1 = Reboot, 2 = Back
 static bool menuNeedsRedraw = true;
-static bool watchNeedsFullClear = true;
 
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
 extern "C" float temperatureRead();
@@ -63,36 +65,41 @@ static void setBacklight(bool on) {
   digitalWrite(TFT_BL_PIN, on ? LOW : HIGH);
 }
 
-static void resetDisplayWindow() {
-  // Normal mode (exits scroll/partial modes)
+static void scrubEntireGramBlack() {
+  // Force normal display mode and clear 132x162 GRAM backing store
   bus->sendCommand(0x13);
 
-  // Full 0..127 column window (CASET = 0x2A)
   bus->sendCommand(0x2A);
   bus->sendData(0x00);
   bus->sendData(0x00);
   bus->sendData(0x00);
-  bus->sendData(0x7F);
+  bus->sendData(0x83); // 131
 
-  // Full 0..127 row window (RASET = 0x2B)
   bus->sendCommand(0x2B);
   bus->sendData(0x00);
   bus->sendData(0x00);
   bus->sendData(0x00);
-  bus->sendData(0x7F);
+  bus->sendData(0xA1); // 161
+
+  bus->sendCommand(0x2C);
+  const uint32_t totalPixels = 132UL * 162UL;
+  for (uint32_t i = 0; i < totalPixels; i++) {
+    bus->sendData(0x00);
+    bus->sendData(0x00);
+  }
 }
 
-static void wipeEntireGlass(uint16_t color = PIP_BG) {
-  resetDisplayWindow();
-  gfx->fillScreen(color);
-  gfx->fillRect(0, 0, 128, 128, color);
+static void flushCanvas() {
+  fb->flush();
 }
 
 static void powerOffWatch() {
   Serial.println("DIONOS: POWER OFF");
   setBacklight(false);
-  wipeEntireGlass(PIP_BG);
-  gfx->displayOff();
+  fb->fillScreen(PIP_BG);
+  flushCanvas();
+  scrubEntireGramBlack();
+  panel->displayOff();
 
   pinMode(POWEROFF_PIN, OUTPUT);
   digitalWrite(POWEROFF_PIN, HIGH);
@@ -111,7 +118,6 @@ static void rebootWatch() {
 
 static float readBatteryVolts() {
   uint32_t raw = analogReadMilliVolts(BAT_ADC_PIN);
-  // Adjust multiplier once you compare against a known battery voltage
   return (raw / 1000.0f) * 2.0f;
 }
 
@@ -122,66 +128,65 @@ static int batteryPercent(float volts) {
   return pct;
 }
 
-static void drawBootScreen(uint32_t elapsedMs, bool firstFrame) {
+static void drawBootScreen(uint32_t elapsedMs) {
   const int progress = min(100, (int)((elapsedMs * 100) / 2000));
 
-  if (firstFrame) {
-    wipeEntireGlass(PIP_BG);
-    gfx->drawRect(2, 2, 124, 124, PIP_GREEN);
-    gfx->drawRect(5, 5, 118, 118, PIP_DIM);
-  }
+  fb->fillScreen(PIP_BG);
+  fb->drawRect(2, 2, 124, 124, PIP_GREEN);
+  fb->drawRect(5, 5, 118, 118, PIP_DIM);
 
-  gfx->setTextColor(PIP_GREEN, PIP_BG);
-  gfx->setTextSize(2);
-  gfx->setCursor(16, 16);
-  gfx->print("DIONOS");
+  fb->setTextColor(PIP_GREEN, PIP_BG);
+  fb->setTextSize(2);
+  fb->setCursor(16, 16);
+  fb->print("DIONOS");
 
-  gfx->setTextSize(1);
-  gfx->setTextColor(PIP_DIM, PIP_BG);
-  gfx->setCursor(14, 38);
-  gfx->print("PIP-OS REV 1.0");
+  fb->setTextSize(1);
+  fb->setTextColor(PIP_DIM, PIP_BG);
+  fb->setCursor(14, 38);
+  fb->print("PIP-OS REV 1.0");
 
-  gfx->setTextColor(PIP_GREEN, PIP_BG);
-  gfx->setCursor(12, 58);
-  gfx->fillRect(12, 56, 104, 12, PIP_BG);
-  gfx->print(progress < 35 ? "INIT SPI BUS..." :
-             progress < 70 ? "READ TELEMETRY." :
-                             "HUD READY");
+  fb->setTextColor(PIP_GREEN, PIP_BG);
+  fb->setCursor(12, 58);
+  fb->print(progress < 35 ? "INIT SPI BUS..." :
+            progress < 70 ? "READ TELEMETRY." :
+                            "HUD READY");
 
-  gfx->drawRect(12, 80, 104, 14, PIP_GREEN);
+  int scanY = 10 + (int)((elapsedMs / 35) % 106);
+  fb->drawFastHLine(7, scanY, 114, PIP_DIM);
+
+  fb->drawRect(12, 80, 104, 14, PIP_GREEN);
   int fillW = (100 * progress) / 100;
-  gfx->fillRect(14, 82, 100, 10, PIP_BG);
   if (fillW > 0) {
-    gfx->fillRect(14, 82, fillW, 10, PIP_GREEN);
+    fb->fillRect(14, 82, fillW, 10, PIP_GREEN);
   }
 
-  gfx->setTextColor(PIP_GREEN, PIP_BG);
-  gfx->setCursor(44, 102);
-  gfx->printf("%3d%%", progress);
+  fb->setTextColor(PIP_GREEN, PIP_BG);
+  fb->setCursor(44, 102);
+  fb->printf("%3d%%", progress);
+
+  flushCanvas();
 }
 
 static void drawWatchFace() {
-  if (watchNeedsFullClear) {
-    wipeEntireGlass(PIP_BG);
-    gfx->drawRect(1, 1, 126, 126, PIP_GREEN);
-    gfx->drawFastHLine(1, 18, 126, PIP_GREEN);
-    gfx->drawFastHLine(1, 78, 126, PIP_DIM);
-    gfx->drawFastHLine(1, 106, 126, PIP_DIM);
-    watchNeedsFullClear = false;
-  }
+  fb->fillScreen(PIP_BG);
+  fb->drawRect(1, 1, 126, 126, PIP_GREEN);
+  fb->drawFastHLine(1, 18, 126, PIP_GREEN);
+  fb->drawFastHLine(1, 78, 126, PIP_DIM);
+  fb->drawFastHLine(1, 106, 126, PIP_DIM);
 
   float vbatt = readBatteryVolts();
   int bpct = batteryPercent(vbatt);
+  bool usbPresent = (digitalRead(USB_DET_PIN) == HIGH);
 
   // Header
-  gfx->setTextSize(1);
-  gfx->setTextColor(PIP_GREEN, PIP_BG);
-  gfx->setCursor(6, 6);
-  gfx->print("DIONOS");
+  fb->setTextSize(1);
+  fb->setTextColor(PIP_GREEN, PIP_BG);
+  fb->setCursor(6, 6);
+  fb->print("DIONOS");
 
-  gfx->setTextColor(PIP_AMBER, PIP_BG);
-  gfx->setCursor(88, 6);
-  gfx->printf("%3d%%", bpct);
+  fb->setTextColor(usbPresent ? PIP_AMBER : PIP_GREEN, PIP_BG);
+  fb->setCursor(82, 6);
+  fb->printf("%s%3d%%", usbPresent ? "+" : "", bpct);
 
   // Clock (uptime until RTC sync)
   uint32_t sec = millis() / 1000;
@@ -189,22 +194,20 @@ static void drawWatchFace() {
   uint32_t mm = (sec / 60) % 60;
   uint32_t ss = sec % 60;
 
-  gfx->fillRect(6, 24, 116, 32, PIP_BG);
-  gfx->setTextSize(3);
-  gfx->setTextColor(PIP_GREEN, PIP_BG);
-  gfx->setCursor(8, 28);
-  gfx->printf("%02lu:%02lu", (unsigned long)hh, (unsigned long)mm);
+  fb->setTextSize(3);
+  fb->setTextColor(PIP_GREEN, PIP_BG);
+  fb->setCursor(8, 28);
+  fb->printf("%02lu:%02lu", (unsigned long)hh, (unsigned long)mm);
 
-  gfx->setTextSize(1);
-  gfx->setTextColor(PIP_DIM, PIP_BG);
-  gfx->setCursor(100, 44);
-  gfx->printf(":%02lu", (unsigned long)ss);
+  fb->setTextSize(1);
+  fb->setTextColor(PIP_DIM, PIP_BG);
+  fb->setCursor(100, 44);
+  fb->printf(":%02lu", (unsigned long)ss);
 
   // Date
-  gfx->fillRect(6, 60, 116, 14, PIP_BG);
-  gfx->setTextColor(PIP_GREEN, PIP_BG);
-  gfx->setCursor(8, 63);
-  gfx->print("2026-12-27  SUN");
+  fb->setTextColor(PIP_GREEN, PIP_BG);
+  fb->setCursor(8, 63);
+  fb->print("2026-12-27  SUN");
 
   // Telemetry
   uint32_t freeHeapKb = ESP.getFreeHeap() / 1024;
@@ -213,35 +216,33 @@ static void drawWatchFace() {
   chipTemp = temperatureRead();
 #endif
 
-  gfx->fillRect(5, 82, 118, 21, PIP_BG);
-  gfx->setCursor(6, 84);
-  gfx->printf("%.2fV  HEAP %luK", vbatt, (unsigned long)freeHeapKb);
+  fb->setCursor(6, 84);
+  fb->printf("%.2fV  HEAP %luK", vbatt, (unsigned long)freeHeapKb);
 
-  gfx->setCursor(6, 95);
+  fb->setCursor(6, 95);
   if (chipTemp > 0.0f && chipTemp < 120.0f) {
-    gfx->printf("%.1fC  %luMHz", chipTemp, (unsigned long)getCpuFrequencyMhz());
+    fb->printf("%.1fC  %luMHz", chipTemp, (unsigned long)getCpuFrequencyMhz());
   } else {
-    gfx->printf("CPU %luMHz", (unsigned long)getCpuFrequencyMhz());
+    fb->printf("CPU %luMHz", (unsigned long)getCpuFrequencyMhz());
   }
 
   // Footer
-  gfx->fillRect(5, 110, 118, 14, PIP_BG);
-  gfx->setTextColor(PIP_AMBER, PIP_BG);
-  gfx->setCursor(6, 113);
-  gfx->print("JOG:PWR  13:OFF");
+  fb->setTextColor(PIP_AMBER, PIP_BG);
+  fb->setCursor(6, 113);
+  fb->print("JOG:PWR  13:OFF");
+
+  flushCanvas();
 }
 
 static void drawPowerMenu() {
-  if (!menuNeedsRedraw) return;
+  fb->fillScreen(PIP_BG);
+  fb->drawRect(3, 3, 122, 122, PIP_GREEN);
+  fb->fillRect(3, 3, 122, 20, PIP_GREEN);
 
-  wipeEntireGlass(PIP_BG);
-  gfx->drawRect(3, 3, 122, 122, PIP_GREEN);
-  gfx->fillRect(3, 3, 122, 20, PIP_GREEN);
-
-  gfx->setTextSize(1);
-  gfx->setTextColor(PIP_BG, PIP_GREEN);
-  gfx->setCursor(24, 9);
-  gfx->print("POWER MENU");
+  fb->setTextSize(1);
+  fb->setTextColor(PIP_BG, PIP_GREEN);
+  fb->setCursor(24, 9);
+  fb->print("POWER MENU");
 
   const char *items[3] = {
     "POWER OFF",
@@ -252,16 +253,17 @@ static void drawPowerMenu() {
   for (int i = 0; i < 3; i++) {
     int y = 34 + i * 24;
     bool sel = (i == menuIndex);
-    gfx->fillRect(10, y - 3, 108, 18, sel ? PIP_GREEN : PIP_BG);
-    gfx->setTextColor(sel ? PIP_BG : PIP_GREEN, sel ? PIP_GREEN : PIP_BG);
-    gfx->setCursor(18, y + 2);
-    gfx->print(items[i]);
+    fb->fillRect(10, y - 3, 108, 18, sel ? PIP_GREEN : PIP_BG);
+    fb->setTextColor(sel ? PIP_BG : PIP_GREEN, sel ? PIP_GREEN : PIP_BG);
+    fb->setCursor(18, y + 2);
+    fb->print(items[i]);
   }
 
-  gfx->setTextColor(PIP_DIM, PIP_BG);
-  gfx->setCursor(10, 111);
-  gfx->print("JOG:CYC/OK 13:OFF");
-  menuNeedsRedraw = false;
+  fb->setTextColor(PIP_DIM, PIP_BG);
+  fb->setCursor(10, 111);
+  fb->print("JOG:CYC/OK 13:OFF");
+
+  flushCanvas();
 }
 
 void setup() {
@@ -284,14 +286,14 @@ void setup() {
   delay(160);
 
   bool busOk = bus->begin(12000000);
-  bool gfxOk = gfx->begin(12000000);
-  Serial.printf("DIONOS bus=%d gfx=%d\n", busOk, gfxOk);
+  bool gfxOk = fb->begin(12000000);
+  Serial.printf("DIONOS bus=%d fb=%d\n", busOk, gfxOk);
 
-  gfx->invertDisplay(true);
-  wipeEntireGlass(PIP_BG);
+  panel->invertDisplay(true);
+  scrubEntireGramBlack();
 
   bootStartMs = millis();
-  drawBootScreen(0, true);
+  drawBootScreen(0);
   setBacklight(true);
 }
 
@@ -316,13 +318,13 @@ void loop() {
 
   if (uiState == STATE_BOOT) {
     uint32_t elapsed = now - bootStartMs;
-    if (now - lastDrawMs >= 80) {
-      drawBootScreen(elapsed, false);
+    if (now - lastDrawMs >= 90) {
+      drawBootScreen(elapsed);
       lastDrawMs = now;
     }
     if (elapsed >= 2100) {
       uiState = STATE_WATCHFACE;
-      watchNeedsFullClear = true;
+      lastDrawMs = 0;
     }
     delay(20);
     return;
@@ -348,7 +350,7 @@ void loop() {
         rebootWatch();
       } else {
         uiState = STATE_WATCHFACE;
-        watchNeedsFullClear = true;
+        lastDrawMs = 0;
       }
       delay(180);
       return;
@@ -363,6 +365,7 @@ void loop() {
 
     if (menuNeedsRedraw) {
       drawPowerMenu();
+      menuNeedsRedraw = false;
     }
   }
 
