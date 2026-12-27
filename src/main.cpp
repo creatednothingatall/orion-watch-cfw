@@ -738,8 +738,8 @@ static void runBeacon() {
     setAdvName("I'M WATCHING YOU", false);
     beaconOn = true;
     rfStatus = "BROADCASTING...";
-    scans.push_back({"I'M WATCHING", "I'M WATCHING YOU", 0, 0, "", 0});
-    scans.push_back({"YOU", "", 0, 0, "", 0});
+    scans.push_back({String("I'M WATCHING"), String("I'M WATCHING YOU"), 0, 0, "", 0});
+    scans.push_back({String("YOU"), String(""), 0, 0, "", 0});
   } else {
     setAdvName(DEVICE_NAME, true);
     beaconOn = false;
@@ -809,7 +809,7 @@ static void runFinder(const String &addr, const String &name) {
     for (int i = 0; i < r.getCount(); i++) {
       const NimBLEAdvertisedDevice *d = r.getDevice(i);
       if (String(d->getAddress().toString().c_str()) == addr)
-        best = max(best, d->getRSSI());
+        best = max(best, (int)d->getRSSI());
     }
     scan->clearResults();
     frame("BLE FINDER");
@@ -946,7 +946,7 @@ static void runCaptive() {
   }
   radioOff();
   bool portal = resp.indexOf("200") < 0;
-  scans.push_back({portal ? "PORTAL?" : "OPEN NET", resp.substring(0, 40), 0, 0, "", 0});
+  scans.push_back({String(portal ? "PORTAL?" : "OPEN NET"), resp.substring(0, 40), 0, 0, "", 0});
   rfListCur = 0;
   rfStatus = portal ? "INTERCEPTED / NO NET" : "NO CAPTIVE PORTAL";
   pulseVibro(portal ? 90 : 50); uiDirty = true;
@@ -965,14 +965,16 @@ static String totpCode() {
   uint64_t counter = (uint64_t)time(nullptr) / 30;
   uint8_t msg[8];
   for (int i = 7; i >= 0; i--) { msg[i] = counter & 0xFF; counter >>= 8; }
-  uint8_t hash[20];
-  mbedtls_md_context_t ctx;
-  mbedtls_md_init(&ctx);
-  mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA1), 1);
-  mbedtls_md_hmac_starts(&ctx, key, klen);
-  mbedtls_md_hmac_update(&ctx, msg, 8);
-  mbedtls_md_hmac_finish(&ctx, hash);
-  mbedtls_md_free(&ctx);
+  uint8_t hash[20], ipad[64], opad[64], inner[20];
+  memset(ipad, 0x36, 64); memset(opad, 0x5C, 64);
+  for (int i = 0; i < klen && i < 64; i++) { ipad[i] ^= key[i]; opad[i] ^= key[i]; }
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+  uint8_t buf[72];
+  memcpy(buf, ipad, 64); memcpy(buf + 64, msg, 8);
+  mbedtls_md(info, buf, 72, inner);
+  uint8_t buf2[84];
+  memcpy(buf2, opad, 64); memcpy(buf2 + 64, inner, 20);
+  mbedtls_md(info, buf2, 84, hash);
   int off = hash[19] & 0x0F;
   uint32_t code = ((hash[off] & 0x7F) << 24) | (hash[off + 1] << 16) |
                   (hash[off + 2] << 8) | hash[off + 3];
@@ -1409,15 +1411,20 @@ static void render(uint32_t now) {
     } else if (mode == M_QR) {
       if (savedSsid.length()) {
         String payload = "WIFI:T:WPA;S:" + savedSsid + ";P:" + savedPass + ";;";
-        QRCode qr; uint8_t qrData[qrcode_getBufferSize(4)];
-        qrcode_initText(&qr, qrData, 4, ECC_MEDIUM, payload.c_str());
-        int scale = max(1, 96 / qr.size);
-        int off = (128 - qr.size * scale) / 2;
-        gfx->fillRect(off - 4, 22, qr.size * scale + 8, qr.size * scale + 8, 0xFFFF);
-        for (int y = 0; y < qr.size; y++)
-          for (int x = 0; x < qr.size; x++)
-            if (qrcode_getModule(&qr, x, y))
-              gfx->fillRect(off + x * scale, 26 + y * scale, scale, scale, BG);
+        esp_qrcode_config_t cfg = ESP_QRCODE_CONFIG_DEFAULT();
+        cfg.display_func = [](esp_qrcode_handle_t qr) {
+          int size = esp_qrcode_get_size(qr);
+          int scale = max(1, 92 / size);
+          int off = (128 - size * scale) / 2;
+          gfx->fillRect(off - 4, 24, size * scale + 8, size * scale + 8, 0xFFFF);
+          for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++)
+              if (esp_qrcode_get_module(qr, x, y))
+                gfx->fillRect(off + x * scale, 28 + y * scale, scale, scale, BG);
+        };
+        cfg.max_qrcode_version = 10;
+        cfg.qrcode_ecc_level = ESP_QRCODE_ECC_MED;
+        esp_qrcode_generate(&cfg, payload.c_str());
         centre(116, 1, MID, savedSsid.substring(0, 18));
       } else centre(56, 1, MID, "NO WIFI SAVED");
     } else if (mode == M_POMO) {
