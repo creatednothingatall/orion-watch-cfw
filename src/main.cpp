@@ -62,7 +62,21 @@ static int cachedCursor = -1, cachedStateKey = -1;
 static const uint32_t AUTO_OFF[] = {0, 15000, 30000, 60000};
 static const char *AUTO_OFF_L[] = {"OFF","15S","30S","60S"};
 static bool vibOn = true, autoNtp = true;
-static int brightIdx = 3, autoOffIdx = 2;
+static int brightIdx = 3, autoOffIdx = 2, vibStr = 1;  // 0 low 1 med 2 high
+static const char *VIB_STR_L[] = {"LOW","MED","HIGH"};
+static const char *BRIGHT_L[] = {"LOW","MED","HIGH","MAX"};
+static uint32_t rfHoverSince = 0;
+static int rfHoverCur = -1, rfDescScroll = -1;
+static const char *RF_DESC[] = {
+ "Lists nearby Wi-Fi networks, strongest first, with channel and signal. Click a network for full detail.",
+ "Lists nearby Bluetooth devices, strongest first, with signal strength. Unnamed devices show their address.",
+ "Radar view of nearby Bluetooth signal strength. Closer devices appear nearer the centre.",
+ "Shows how many networks sit on each Wi-Fi channel. Pick a quiet channel, ideally 1, 6 or 11, for your router.",
+ "Checks common ports on your own router only, to see which services it exposes on your home network.",
+ "Sweeps for AirTag, Tile and SmartTag style trackers nearby. Buzzes if it finds one.",
+ "Listens for deauthentication frames that kick devices off Wi-Fi. Lots of them may mean an attack on your network.",
+ "Scans and logs new Wi-Fi networks to flash with time, channel and signal, building a survey as you walk.",
+ "Summary of your last Wi-Fi and Bluetooth scans. Click to run a fresh Bluetooth scan."};
 
 static String savedSsid, savedPass, selectedSsid, enteredPass, rfStatus = "READY";
 static const char PASS_CHARS[] =
@@ -119,9 +133,11 @@ static float battVolts() {
 }
 static int battPct(float v) { return constrain((int)((v - 3.30f) / 0.90f * 100.0f), 0, 100); }
 
+static const int VIB_DUTY[] = {110, 185, 255};
+static void vibroWrite(bool on) { ledcWrite(VIBRO, on ? VIB_DUTY[vibStr] : 0); }
 static void pulseVibro(uint16_t ms = 35) {
   if (!vibOn || !ms) return;
-  digitalWrite(VIBRO, HIGH); vibroOffAt = millis() + ms;
+  vibroWrite(true); vibroOffAt = millis() + ms;
 }
 static void setLeds(int level) {  // 0..4 signal meter
   for (int i = 0; i < 4; i++) digitalWrite(LED_PINS[i], i < level ? HIGH : LOW);
@@ -131,9 +147,9 @@ static void setRgb(bool r, bool g, bool b) {  // active-LOW
   digitalWrite(RGB_PINS[1], g ? LOW : HIGH);
   digitalWrite(RGB_PINS[2], b ? LOW : HIGH);
 }
+static const int BL_DUTY[] = {205, 150, 80, 0};  // active-low, 0 = full bright
 static void backlight(bool on) {
-  pinMode(TFT_BL, OUTPUT);
-  digitalWrite(TFT_BL, on ? LOW : HIGH);  // active-low
+  ledcWrite(TFT_BL, on ? BL_DUTY[brightIdx] : 255);
   screenSleeping = !on;
 }
 static bool wakeTouch(uint32_t now) {
@@ -238,7 +254,7 @@ static void savePrefs() {
   prefs.putInt("aoff", autoOffIdx); prefs.putString("ssid", savedSsid);
   prefs.putString("pass", savedPass); prefs.putBool("antp", autoNtp);
   prefs.putBool("alm_en", alarmOn); prefs.putInt("alm_h", alarmH);
-  prefs.putInt("alm_m", alarmM); prefs.putInt("tmr_m", timerSetMin); prefs.putFloat("bcal", battCal);
+  prefs.putInt("alm_m", alarmM); prefs.putInt("tmr_m", timerSetMin); prefs.putFloat("bcal", battCal); prefs.putInt("vstr", vibStr);
   prefs.end();
 }
 static void loadPrefs() {
@@ -247,9 +263,9 @@ static void loadPrefs() {
   autoOffIdx = prefs.getInt("aoff", 2); savedSsid = prefs.getString("ssid", "");
   savedPass = prefs.getString("pass", ""); autoNtp = prefs.getBool("antp", true);
   alarmOn = prefs.getBool("alm_en", false); alarmH = prefs.getInt("alm_h", 7);
-  alarmM = prefs.getInt("alm_m", 0); timerSetMin = prefs.getInt("tmr_m", 5); battCal = prefs.getFloat("bcal", 2.0f);
+  alarmM = prefs.getInt("alm_m", 0); timerSetMin = prefs.getInt("tmr_m", 5); battCal = prefs.getFloat("bcal", 2.0f); vibStr = prefs.getInt("vstr", 1);
   prefs.end();
-  brightIdx = constrain(brightIdx, 0, 3); autoOffIdx = constrain(autoOffIdx, 0, 3);
+  brightIdx = constrain(brightIdx, 0, 3); vibStr = constrain(vibStr, 0, 2); autoOffIdx = constrain(autoOffIdx, 0, 3);
   alarmH = constrain(alarmH, 0, 23); alarmM = constrain(alarmM, 0, 59);
   timerSetMin = constrain(timerSetMin, 1, 180);
   timerRemain = (uint32_t)timerSetMin * 60000UL;
@@ -580,12 +596,12 @@ static void startRinging(uint32_t now, const char *label) {
   ringing = true; ringingDrawn = false; ringingLabel = label;
   ringEndAt = now + 15000; nextRingAt = now;
   wakeTouch(now);
-  digitalWrite(VIBRO, HIGH); vibroOffAt = now + 400;  // timer ignores VIB toggle
+  vibroWrite(true); vibroOffAt = now + 400;  // timer ignores VIB toggle
   setRgb(true, false, false);
   uiDirty = true;
 }
 static void stopRinging() {
-  ringing = false; digitalWrite(VIBRO, LOW); vibroOffAt = 0;
+  ringing = false; vibroWrite(false); vibroOffAt = 0;
   setRgb(false, false, false); uiDirty = true;
 }
 static void updateClocks(uint32_t now) {
@@ -612,7 +628,7 @@ static void updateClocks(uint32_t now) {
   if (ringing) {
     if ((int32_t)(now - ringEndAt) >= 0) stopRinging();
     else if ((int32_t)(now - nextRingAt) >= 0) {
-      digitalWrite(VIBRO, HIGH); vibroOffAt = now + 400; nextRingAt = now + 650;
+      vibroWrite(true); vibroOffAt = now + 400; nextRingAt = now + 650;
     }
   }
 }
@@ -753,7 +769,53 @@ static void render(uint32_t now) {
 
   if (mode == M_MENU)  { drawList("MENU", MENU, countOf(MENU), menuCur, 22, 11, "> ", " <"); return; }
   if (mode == M_CLOCKS){ drawList("CLOCKS", CLOCKS, countOf(CLOCKS), clockCur, 36, 22, "> ", " <"); return; }
-  if (mode == M_RF_MENU){ drawList("RF TOOLS", RF, countOf(RF), rfCur, 23, 11, "[", "]"); return; }
+  if (mode == M_RF_MENU) {
+    if (rfCur != rfHoverCur) {  // moved: restart hover timer, redraw list
+      rfHoverCur = rfCur; rfHoverSince = now; rfDescScroll = -1;
+      cachedMode = (Mode)-1;
+    }
+    if (now - rfHoverSince < 2000) {
+      drawList("RF TOOLS", RF, countOf(RF), rfCur, 23, 11, "[", "]");
+      return;
+    }
+    // Hovered 2s+: auto-scrolling description, partial repaint only
+    String desc = RF_DESC[rfCur];
+    String lines[16]; int n = 0;
+    while (desc.length() && n < 16) {
+      if ((int)desc.length() <= 19) { lines[n++] = desc; break; }
+      int cut = desc.lastIndexOf(' ', 19);
+      if (cut <= 0) cut = 19;
+      lines[n++] = desc.substring(0, cut);
+      desc = desc.substring(cut + 1);
+    }
+    const int VIS = 6;
+    int maxScroll = max(0, n - VIS);
+    uint32_t ph = (now - rfHoverSince - 2000) % (1500 + (uint32_t)maxScroll * 900 + 2000);
+    int scroll = 0;
+    if (ph >= 1500 && maxScroll > 0)
+      scroll = min(maxScroll, 1 + (int)((ph - 1500) / 900));
+    if (rfDescScroll == -1) {  // first description frame
+      frame(RF[rfCur]);
+      centre(112, 1, MID, "L/R:MOVE CLK:RUN");
+    }
+    if (scroll != rfDescScroll) {
+      gfx->fillRect(5, 24, 118, 82, BG);
+      gfx->setTextSize(1); gfx->setTextColor(BRIGHT, BG);
+      for (int i = 0; i < VIS && scroll + i < n; i++) {
+        gfx->setCursor(8, 28 + i * 13);
+        gfx->print(lines[scroll + i]);
+      }
+      if (maxScroll > 0) {
+        int barH = max(10, 78 * VIS / n);
+        int barY = 26 + (78 - barH) * scroll / maxScroll;
+        gfx->fillRect(121, 26, 2, 78, DIM);
+        gfx->fillRect(121, barY, 2, barH, AMBER);
+      }
+      rfDescScroll = scroll;
+    }
+    cachedMode = mode; uiDirty = false;
+    return;
+  }
 
   if (mode == M_RF_RUN && rfCur == 2) {  // radar animates
     if (uiDirty || cachedMode != mode) { frame("RSSI RADAR"); cachedMode = mode; uiDirty = false; }
@@ -790,16 +852,18 @@ static void render(uint32_t now) {
   }
   if (mode == M_OPTIONS) {
     char calBuf[20]; snprintf(calBuf, sizeof(calBuf), "BAT CAL: %.2f", battCal);
-    String lines[7] = {"WIFI SETUP", String("AUTO NTP: ") + (autoNtp ? "ON" : "OFF"),
-      String("VIB: ") + (vibOn ? "ON" : "OFF"), String("SLEEP: ") + AUTO_OFF_L[autoOffIdx],
+    String lines[9] = {"WIFI SETUP", String("AUTO NTP: ") + (autoNtp ? "ON" : "OFF"),
+      String("VIB: ") + (vibOn ? "ON" : "OFF"), String("VIB STR: ") + VIB_STR_L[vibStr],
+      String("BRIGHT: ") + BRIGHT_L[brightIdx], String("SLEEP: ") + AUTO_OFF_L[autoOffIdx],
       calBuf, "REBOOT WATCH", "SLEEP NOW"};
-    int key = (autoNtp ? 1 : 0) | (vibOn ? 2 : 0) | (autoOffIdx << 4) | ((int)(battCal * 100) << 8);
+    int key = (autoNtp ? 1 : 0) | (vibOn ? 2 : 0) | (autoOffIdx << 4) |
+              ((int)(battCal * 100) << 8) | (vibStr << 20) | (brightIdx << 24);
     bool entering = cachedMode != mode;
     if (entering) frame("OPTIONS");
     if (entering || key != cachedStateKey || optCur != cachedCursor) {
-      for (int i = 0; i < 7; i++) {
+      for (int i = 0; i < 9; i++) {
         bool sel = i == optCur;
-        menuRow(23 + i * 14, 12, i == 6 ? WARN : sel ? AMBER : BRIGHT,
+        menuRow(23 + i * 11, 10, i == 8 ? WARN : sel ? AMBER : BRIGHT,
                 sel ? "> " + lines[i] + " <" : lines[i], sel);
       }
       cachedCursor = optCur; cachedStateKey = key;
@@ -1000,7 +1064,8 @@ static void startWifiPick() {
 
 // ---------- setup / loop ----------
 void setup() {
-  pinMode(VIBRO, OUTPUT); digitalWrite(VIBRO, LOW);
+  ledcAttach(VIBRO, 5000, 8); ledcWrite(VIBRO, 0);
+  ledcAttach(TFT_BL, 5000, 8); ledcWrite(TFT_BL, 255);
   // LED/RGB pins untouched: driving GPIO45 white-screens the display
   for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) pinMode(p, INPUT_PULLDOWN);
   pinMode(CHRG_IN, INPUT_PULLUP);
@@ -1042,7 +1107,7 @@ void setup() {
 void loop() {
   uint32_t now = millis();
   if (vibroOffAt && (int32_t)(now - vibroOffAt) >= 0) {
-    digitalWrite(VIBRO, LOW); vibroOffAt = 0;
+    vibroWrite(false); vibroOffAt = 0;
   }
   updateClocks(now);
   uint32_t timeout = AUTO_OFF[autoOffIdx];
@@ -1063,7 +1128,7 @@ void loop() {
       case M_MENU: menuCur = wrap(menuCur + step, countOf(MENU)); break;
       case M_CLOCKS: clockCur = wrap(clockCur + step, countOf(CLOCKS)); break;
       case M_RF_MENU: rfCur = wrap(rfCur + step, countOf(RF)); break;
-      case M_OPTIONS: optCur = wrap(optCur + step, 7); break;
+      case M_OPTIONS: optCur = wrap(optCur + step, 9); break;
       case M_PHONE: sendGb(step > 0 ? "{\"t\":\"music\",\"n\":\"next\"}" : "{\"t\":\"music\",\"n\":\"previous\"}"); break;
       case M_TIMER:
         if (!timerRun) {
@@ -1128,7 +1193,7 @@ void loop() {
             syncNtp(true); mode = M_TIME;
           } else enteredPass += PASS_CHARS[passCur];
           break;
-        case M_RF_MENU: mode = M_RF_RUN; runRfTool(); break;
+        case M_RF_MENU: rfHoverCur = -1; mode = M_RF_RUN; runRfTool(); break;
         case M_RF_RUN:
           if (rfCur == 0 && !scans.empty()) mode = M_WIFI_DETAIL;
           else runRfTool();
@@ -1142,10 +1207,12 @@ void loop() {
           if (optCur == 0) startWifiPick();
           else if (optCur == 1) { autoNtp = !autoNtp; savePrefs(); }
           else if (optCur == 2) { vibOn = !vibOn; savePrefs(); pulseVibro(45); }
-          else if (optCur == 3) { autoOffIdx = wrap(autoOffIdx + 1, 4); savePrefs(); }
-          else if (optCur == 4) { battCal += 0.05f; if (battCal > 2.60f) battCal = 1.60f; savePrefs(); }
-          else if (optCur == 5) { pulseVibro(60); delay(80); ESP.restart(); }
-          else { pulseVibro(80); delay(100); digitalWrite(VIBRO, LOW); backlight(false); mode = M_WATCH; }
+          else if (optCur == 3) { vibStr = wrap(vibStr + 1, 3); vibOn = true; savePrefs(); pulseVibro(150); }
+          else if (optCur == 4) { brightIdx = wrap(brightIdx + 1, 4); savePrefs(); backlight(true); }
+          else if (optCur == 5) { autoOffIdx = wrap(autoOffIdx + 1, 4); savePrefs(); }
+          else if (optCur == 6) { battCal += 0.05f; if (battCal > 2.60f) battCal = 1.60f; savePrefs(); }
+          else if (optCur == 7) { pulseVibro(60); delay(80); ESP.restart(); }
+          else { pulseVibro(80); delay(100); vibroWrite(false); backlight(false); mode = M_WATCH; }
           break;
         default: break;
       }
@@ -1172,7 +1239,7 @@ void loop() {
     }
   }
   if (bBack.stable && now - bBack.pressedAt >= 1500) {
-    pulseVibro(80); delay(100); digitalWrite(VIBRO, LOW);
+    pulseVibro(80); delay(100); vibroWrite(false);
     backlight(false); mode = M_WATCH; uiDirty = true;
     bBack.pressedAt = now;  // don't retrigger every loop
   }
