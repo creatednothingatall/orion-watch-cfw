@@ -18,7 +18,7 @@ Arduino_DataBus *bus = new Arduino_ESP32SPI(
 Arduino_GFX *gfx = new Arduino_ST7735(
   bus,
   TFT_RST_PIN,
-  0 /* rotation */,
+  1 /* rotation: use 1 (90 CW) or 3 (270 CW) if upside down */,
   true /* IPS */,
   128 /* width */,
   128 /* height */
