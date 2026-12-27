@@ -12,7 +12,8 @@
 #include <cstdlib>
 #include <vector>
 
-static constexpr int TFT_BL_PIN   = 36;
+// Confirmed Orion Watch display, battery, RTC & radio pins (schematic v1.0)
+static constexpr int TFT_BL_PIN   = 36; // Active-low backlight
 static constexpr int TFT_RST_PIN  = 17;
 static constexpr int TFT_DC_PIN   = 18;
 static constexpr int TFT_MOSI     = 19;
@@ -22,15 +23,18 @@ static constexpr int I2C_SDA_PIN  = 8;
 static constexpr int I2C_SCL_PIN  = 9;
 static constexpr uint8_t PCF8563_ADDR = 0x51;
 
+// Adjust once you have a full-charge ADC12 reading
 static constexpr float BAT_DIVIDER = 2.0f;
 
-static constexpr int BTN_BACK_PIN   = 14;
-static constexpr int BTN_PWR_OFF    = 21;
-static constexpr int VIBRO_PIN      = 37;
-static constexpr int LEVER_RIGHT    = 38;
-static constexpr int LEVER_PUSH     = 39;
-static constexpr int LEVER_LEFT     = 40;
+// Confirmed Orion Watch button, power & haptic pins (schematic v1.0)
+static constexpr int BTN_BACK_PIN   = 14; // SW4: Back / Power (active-HIGH)
+static constexpr int BTN_PWR_OFF    = 21; // Disabled for safety
+static constexpr int VIBRO_PIN      = 37; // Vibration motor drive
+static constexpr int LEVER_RIGHT    = 38; // Jog wheel direction 1 (active-HIGH)
+static constexpr int LEVER_PUSH     = 39; // Jog wheel click (active-HIGH)
+static constexpr int LEVER_LEFT     = 40; // Jog wheel direction 2 (active-HIGH)
 
+// Nordic UART Service UUIDs
 #define SERVICE_UUID           "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 #define CHARACTERISTIC_UUID_RX "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 #define CHARACTERISTIC_UUID_TX "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
@@ -38,6 +42,7 @@ static constexpr int LEVER_LEFT     = 40;
 static const char *const DEVICE_NAME = "CircuitMess Orion Watch";
 static const char *const UK_TZ       = "GMT0BST,M3.5.0/1,M10.5.0";
 
+// Pip-Boy 3000 RGB565 palette
 static constexpr uint16_t PB_BG      = 0x0000;
 static constexpr uint16_t PB_BRIGHT  = 0x07E0;
 static constexpr uint16_t PB_MID     = 0x0540;
@@ -172,12 +177,13 @@ struct BtnState {
   bool stable;
   uint32_t lastChangeMs;
   uint32_t pressedAtMs;
+  uint32_t lastRepeatMs;
 };
 
-static BtnState btnLeft  = {LEVER_LEFT,  false, false, 0, 0};
-static BtnState btnRight = {LEVER_RIGHT, false, false, 0, 0};
-static BtnState btnPush  = {LEVER_PUSH,  false, false, 0, 0};
-static BtnState btnBack  = {BTN_BACK_PIN, false, false, 0, 0};
+static BtnState btnLeft  = {LEVER_LEFT,  false, false, 0, 0, 0};
+static BtnState btnRight = {LEVER_RIGHT, false, false, 0, 0, 0};
+static BtnState btnPush  = {LEVER_PUSH,  false, false, 0, 0, 0};
+static BtnState btnBack  = {BTN_BACK_PIN, false, false, 0, 0, 0};
 
 static uint8_t bin2bcd(int val) {
   return (uint8_t)(((val / 10) << 4) | (val % 10));
@@ -677,25 +683,27 @@ static void setupBle() {
 }
 
 static void playBootAnimation() {
-  applyBacklightSolid(false);
+  applyBacklightSolid(true);
   gfx->fillScreen(PB_BG);
   gfx->drawRoundRect(2, 2, 124, 124, 6, PB_BRIGHT);
   drawCenteredText(20, 2, PB_BRIGHT, "DIONOS");
-  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.5.1");
+  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.5.2");
+  gfx->drawRect(11, 74, 106, 12, PB_MID);
 
-  for (int i = 0; i <= 100; i += 10) {
+  // ~6s smooth progress + ~1s hold = ~7 seconds total
+  for (int i = 0; i <= 100; i++) {
     int barW = (104 * i) / 100;
-    gfx->drawRect(11, 74, 106, 12, PB_MID);
     gfx->fillRect(12, 75, barW, 10, PB_BRIGHT);
-    char buf[16];
-    snprintf(buf, sizeof(buf), "BOOT %d%%", i);
-    gfx->fillRect(10, 94, 108, 12, PB_BG);
-    drawCenteredText(94, 1, PB_MID, buf);
-    delay(55);
+    if (i % 5 == 0 || i == 100) {
+      char buf[16];
+      snprintf(buf, sizeof(buf), "BOOT %d%%", i);
+      gfx->fillRect(10, 94, 108, 12, PB_BG);
+      drawCenteredText(94, 1, PB_MID, buf);
+    }
+    delay(60);
   }
-  applyBacklightSolid(true);
   pulseVibro(50);
-  delay(300);
+  delay(940);
 }
 
 static void renderUi(uint32_t now) {
@@ -728,7 +736,7 @@ static void renderUi(uint32_t now) {
     if (!frameChanged && !voltsChanged && !timeChanged && !stateChanged) return;
 
     if (frameChanged) {
-      drawPipFrame("DIONOS STAT");
+      drawPipFrame("DIONOS");
     }
 
     if (frameChanged || timeChanged) {
@@ -830,8 +838,8 @@ static void renderUi(uint32_t now) {
     else tok = String("[ ") + PASS_CHARS[passCursor] + " ]";
 
     drawCenteredText(68, 2, PB_AMBER, tok);
-    drawCenteredText(94, 1, PB_BRIGHT, "L/R:CHAR CLK:ADD");
-    drawCenteredText(109, 1, PB_MID, "BACK:CANCEL");
+    drawCenteredText(94, 1, PB_BRIGHT, "HOLD L/R:FAST SCRL");
+    drawCenteredText(109, 1, PB_MID, "CLK:ADD  BACK:EX");
   } else if (uiMode == MODE_SYS) {
     drawPipFrame("SYS INFO");
     char b1[24], b2[24], b3[24], b4[24];
@@ -917,8 +925,33 @@ static bool pollBtnEdge(BtnState &b, uint32_t now) {
     b.stable = raw;
     if (b.stable) {
       b.pressedAtMs = now;
+      b.lastRepeatMs = now;
       return true;
     }
+  }
+  return false;
+}
+
+// Edge press + accelerating auto-repeat while held
+static bool pollBtnRepeat(BtnState &b, uint32_t now, bool &isRepeat) {
+  if (pollBtnEdge(b, now)) {
+    isRepeat = false;
+    return true;
+  }
+  if (!b.stable) return false;
+
+  uint32_t heldMs = now - b.pressedAtMs;
+  if (heldMs < 350) return false;
+
+  uint32_t intervalMs = 220;
+  if (heldMs > 2200)      intervalMs = 45;
+  else if (heldMs > 1500) intervalMs = 75;
+  else if (heldMs > 900)  intervalMs = 120;
+
+  if ((now - b.lastRepeatMs) >= intervalMs) {
+    b.lastRepeatMs = now;
+    isRepeat = true;
+    return true;
   }
   return false;
 }
@@ -979,9 +1012,10 @@ void loop() {
     applyBacklightSolid(false);
   }
 
-  if (pollBtnEdge(btnLeft, now)) {
+  bool isRep = false;
+  if (pollBtnRepeat(btnLeft, now, isRep)) {
     wakeAndTouch(now);
-    pulseVibro(20);
+    if (!isRep) pulseVibro(20);
     if (uiMode == MODE_MENU) menuCursor = (menuCursor + MENU_COUNT - 1) % MENU_COUNT;
     else if (uiMode == MODE_RF_MENU) rfCursor = (rfCursor + RF_COUNT - 1) % RF_COUNT;
     else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 4) % 5;
@@ -990,13 +1024,15 @@ void loop() {
       wifiPickCursor = (wifiPickCursor + (int)scanResults.size() - 1) % (int)scanResults.size();
     } else if (uiMode == MODE_WIFI_PASS) {
       passCursor = (passCursor + PASS_OPT_TOTAL - 1) % PASS_OPT_TOTAL;
-    } else uiMode = MODE_MENU;
+    } else if (!isRep) {
+      uiMode = MODE_MENU;
+    }
     uiDirty = true;
   }
 
-  if (pollBtnEdge(btnRight, now)) {
+  if (pollBtnRepeat(btnRight, now, isRep)) {
     wakeAndTouch(now);
-    pulseVibro(20);
+    if (!isRep) pulseVibro(20);
     if (uiMode == MODE_MENU) menuCursor = (menuCursor + 1) % MENU_COUNT;
     else if (uiMode == MODE_RF_MENU) rfCursor = (rfCursor + 1) % RF_COUNT;
     else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 1) % 5;
@@ -1005,7 +1041,9 @@ void loop() {
       wifiPickCursor = (wifiPickCursor + 1) % (int)scanResults.size();
     } else if (uiMode == MODE_WIFI_PASS) {
       passCursor = (passCursor + 1) % PASS_OPT_TOTAL;
-    } else uiMode = MODE_RF_MENU;
+    } else if (!isRep) {
+      uiMode = MODE_RF_MENU;
+    }
     uiDirty = true;
   }
 
