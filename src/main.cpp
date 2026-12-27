@@ -24,7 +24,7 @@ static constexpr uint8_t PCF8563_ADDR = 0x51;
 
 // Confirmed Orion Watch button, power & haptic pins (schematic v1.0)
 static constexpr int BTN_BACK_PIN   = 14; // SW4: Back / Power (active-HIGH)
-static constexpr int BTN_PWR_OFF    = 21; // POWEROFF latch
+static constexpr int BTN_PWR_OFF    = 21; // Disabled in this test build
 static constexpr int VIBRO_PIN      = 37; // Vibration motor drive
 static constexpr int LEVER_RIGHT    = 38; // Jog wheel direction 1 (active-HIGH)
 static constexpr int LEVER_PUSH     = 39; // Jog wheel click (active-HIGH)
@@ -271,16 +271,21 @@ static void wakeAndTouch(uint32_t now) {
 }
 
 static void shutdownHardware() {
-  pulseVibro(120);
-  delay(140);
+  // BTN_PWR_OFF latch intentionally disabled for boot-cutout testing
+  pulseVibro(80);
+  delay(100);
   digitalWrite(VIBRO_PIN, LOW);
   applyBacklightSolid(false);
-  digitalWrite(BTN_PWR_OFF, HIGH);
-  delay(500);
+  uiMode = MODE_WATCH;
+  uiDirty = true;
+}
+
+static uint32_t readBatteryMv() {
+  return analogReadMilliVolts(BAT_ADC_PIN);
 }
 
 static float readBatteryVolts() {
-  return (analogReadMilliVolts(BAT_ADC_PIN) / 1000.0f) * 2.0f;
+  return (readBatteryMv() / 1000.0f) * 2.0f;
 }
 
 static int batteryPercent(float v) {
@@ -563,7 +568,7 @@ static void playBootAnimation() {
   gfx->fillScreen(PB_BG);
   gfx->drawRoundRect(2, 2, 124, 124, 6, PB_BRIGHT);
   drawCenteredText(20, 2, PB_BRIGHT, "DIONOS");
-  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.4");
+  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.4T");
 
   for (int i = 0; i <= 100; i += 10) {
     int barW = (104 * i) / 100;
@@ -585,6 +590,7 @@ static void renderUi(uint32_t now) {
 
   time_t nowSec = time(nullptr);
   struct tm *t = localtime(&nowSec);
+  uint32_t batMv = readBatteryMv();
   float vbat = readBatteryVolts();
 
   if (uiMode == MODE_RF_RUN && rfCursor == 2) {
@@ -673,9 +679,9 @@ static void renderUi(uint32_t now) {
     drawPipFrame("SYS INFO");
     char b1[24], b2[24], b3[24], b4[24];
     snprintf(b1, sizeof(b1), "BAT: %d%% %.2fV", batteryPercent(vbat), vbat);
-    snprintf(b2, sizeof(b2), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
-    snprintf(b3, sizeof(b3), "RTC:%s UP:%lus", rtcOk ? "OK" : "NO", (unsigned long)(now / 1000));
-    snprintf(b4, sizeof(b4), "BL:%u%% %s", BRIGHT_PCTS[brightnessIdx], vibEnabled ? "VIB:ON" : "VIB:OFF");
+    snprintf(b2, sizeof(b2), "ADC12: %lu mV", (unsigned long)batMv);
+    snprintf(b3, sizeof(b3), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
+    snprintf(b4, sizeof(b4), "RTC:%s P21:OFF", rtcOk ? "OK" : "NO");
     drawCenteredText(27, 1, PB_AMBER, b1);
     drawCenteredText(45, 1, PB_BRIGHT, b2);
     drawCenteredText(63, 1, PB_MID, b3);
@@ -726,7 +732,7 @@ static void renderUi(uint32_t now) {
       String("DIM: ") + BRIGHT_PCTS[brightnessIdx] + "%",
       String("AUTO: ") + AUTO_OFF_LABELS[autoOffIdx],
       "REBOOT WATCH",
-      "SHUTDOWN"
+      "SLEEP (NO LATCH)"
     };
     for (int i = 0; i < 5; i++) {
       int y = 27 + i * 16;
@@ -761,9 +767,6 @@ static bool pollBtnEdge(BtnState &b, uint32_t now) {
 }
 
 void setup() {
-  pinMode(BTN_PWR_OFF, OUTPUT);
-  digitalWrite(BTN_PWR_OFF, LOW);
-
   pinMode(VIBRO_PIN, OUTPUT);
   digitalWrite(VIBRO_PIN, LOW);
 
