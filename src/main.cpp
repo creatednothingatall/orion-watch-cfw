@@ -182,7 +182,6 @@ static void setupBle() {
   pService->start();
 
   NimBLEAdvertisementData advData;
-  advData.setFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
   advData.setName("CircuitMess Orion Watch");
 
   NimBLEAdvertisementData scanRespData;
