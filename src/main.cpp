@@ -398,12 +398,12 @@ static void runBleScan() {
 
   NimBLEScan *scan = NimBLEDevice::getScan();
   scan->setActiveScan(true);
-  NimBLEScanResults results = scan->getResults(2500, false);
+  NimBLEScanResults *results = scan->getResults(2500, false);
 
-  int count = results.getCount();
+  int count = results->getCount();
   lastBleCount = count;
   for (int i = 0; i < count && i < 12; i++) {
-    const NimBLEAdvertisedDevice *dev = results.getDevice(i);
+    const NimBLEAdvertisedDevice *dev = results->getDevice(i);
     String name = dev->getName().c_str();
     if (name.length() == 0) name = dev->getAddress().toString().c_str();
     scanResults.push_back({name.substring(0, 12), dev->getRSSI()});
@@ -506,4 +506,387 @@ static void handleBlePacket(const String &raw) {
 }
 
 class ServerCallbacks : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer *, NimBLEConnInfo &) override { bleConnected = true; uiDirty
+  void onConnect(NimBLEServer *, NimBLEConnInfo &) override {
+    bleConnected = true;
+    uiDirty = true;
+  }
+  void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override {
+    bleConnected = false;
+    uiDirty = true;
+  }
+};
+
+class RxCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *pChar, NimBLEConnInfo &) override {
+    NimBLEAttValue val = pChar->getValue();
+    if (val.size() == 0) return;
+    String chunk(reinterpret_cast<const char *>(val.data()), val.size());
+    if (chunk.indexOf("notify") >= 0 || chunk.indexOf("setTime(") >= 0) handleBlePacket(chunk);
+    for (size_t i = 0; i < chunk.length(); i++) {
+      char c = chunk[i];
+      if (c == ';' || c == '\n' || c == '\r') {
+        if (rxBuffer.length() > 0) {
+          handleBlePacket(rxBuffer);
+          rxBuffer = "";
+        }
+      } else {
+        rxBuffer += c;
+        if (rxBuffer.length() > 512) rxBuffer = "";
+      }
+    }
+  }
+};
+
+static void setupBle() {
+  NimBLEDevice::init(DEVICE_NAME);
+  pServer = NimBLEDevice::createServer();
+  pServer->setCallbacks(new ServerCallbacks());
+  NimBLEService *svc = pServer->createService(SERVICE_UUID);
+  pTxCharacteristic = svc->createCharacteristic(CHARACTERISTIC_UUID_TX, NIMBLE_PROPERTY::NOTIFY);
+  NimBLECharacteristic *rx = svc->createCharacteristic(
+    CHARACTERISTIC_UUID_RX,
+    NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR
+  );
+  rx->setCallbacks(new RxCallbacks());
+  svc->start();
+
+  NimBLEAdvertisementData adv;
+  adv.setName(DEVICE_NAME);
+  adv.addServiceUUID(NimBLEUUID(SERVICE_UUID));
+  NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
+  advertising->setAdvertisementData(adv);
+  advertising->start();
+  bleInitialized = true;
+}
+
+static void playBootAnimation() {
+  applyBacklightSolid(false);
+  gfx->fillScreen(PB_BG);
+  gfx->drawRoundRect(2, 2, 124, 124, 6, PB_BRIGHT);
+  drawCenteredText(20, 2, PB_BRIGHT, "DIONOS");
+  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.4");
+
+  for (int i = 0; i <= 100; i += 10) {
+    int barW = (104 * i) / 100;
+    gfx->drawRect(11, 74, 106, 12, PB_MID);
+    gfx->fillRect(12, 75, barW, 10, PB_BRIGHT);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "BOOT %d%%", i);
+    gfx->fillRect(10, 94, 108, 12, PB_BG);
+    drawCenteredText(94, 1, PB_MID, buf);
+    delay(55);
+  }
+  applyBacklightSolid(true);
+  pulseVibro(50);
+  delay(300);
+}
+
+static void renderUi(uint32_t now) {
+  if (screenSleeping) return;
+
+  time_t nowSec = time(nullptr);
+  struct tm *t = localtime(&nowSec);
+  float vbat = readBatteryVolts();
+
+  if (uiMode == MODE_RF_RUN && rfCursor == 2) {
+    if (uiDirty || cachedMode != uiMode) {
+      drawPipFrame("RSSI RADAR");
+      cachedMode = uiMode;
+      uiDirty = false;
+    }
+    if (now - lastRadarMs >= 90) {
+      drawRadarCanvas();
+      lastRadarMs = now;
+    }
+    return;
+  }
+
+  if (uiMode == MODE_WATCH) {
+    bool frameChanged = uiDirty || (cachedMode != MODE_WATCH);
+    bool voltsChanged = (cachedVolts < 0.0f) || (fabsf(vbat - cachedVolts) >= 0.05f);
+    bool timeChanged  = (t->tm_min != cachedMin) || (t->tm_hour != cachedHour) || (t->tm_mday != cachedDay);
+    bool stateChanged = (timeSynced != cachedSynced) || (bleConnected != cachedBle);
+
+    if (!frameChanged && !voltsChanged && !timeChanged && !stateChanged) return;
+
+    if (frameChanged) {
+      drawPipFrame("DIONOS STAT");
+    }
+
+    if (frameChanged || timeChanged) {
+      gfx->fillRect(8, 25, 112, 29, PB_BG);
+      char timeBuf[8];
+      snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", t->tm_hour, t->tm_min);
+      drawCenteredText(28, 3, PB_BRIGHT, timeBuf);
+
+      gfx->fillRect(8, 57, 112, 12, PB_BG);
+      static const char *const DAYS[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+      char dateBuf[24];
+      snprintf(dateBuf, sizeof(dateBuf), "%s %02d/%02d/%04d",
+               DAYS[t->tm_wday % 7], t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
+      drawCenteredText(59, 1, PB_MID, dateBuf);
+    }
+
+    if (frameChanged || voltsChanged) {
+      drawBatteryHud(75, vbat);
+    }
+
+    if (frameChanged || stateChanged) {
+      gfx->fillRect(6, 109, 116, 12, PB_BG);
+      const char *srcTag = timeSynced ? (rtcOk ? "RTC" : "BLE") : "LOC";
+      char footBuf[24];
+      snprintf(footBuf, sizeof(footBuf), "%s %s CLK:MENU", srcTag, bleConnected ? "LINK" : "SCAN");
+      drawCenteredText(111, 1, PB_MID, footBuf);
+    }
+
+    cachedMode = MODE_WATCH;
+    cachedMin = t->tm_min;
+    cachedHour = t->tm_hour;
+    cachedDay = t->tm_mday;
+    cachedSynced = timeSynced;
+    cachedBle = bleConnected;
+    cachedVolts = vbat;
+    uiDirty = false;
+    return;
+  }
+
+  if (!uiDirty && cachedMode == uiMode) return;
+
+  if (uiMode == MODE_MENU) {
+    drawPipFrame("PIP MENU");
+    for (int i = 0; i < MENU_COUNT; i++) {
+      int y = 25 + i * 15;
+      if (i == menuCursor) {
+        gfx->fillRect(10, y - 2, 108, 12, PB_DIM);
+        drawCenteredText(y, 1, PB_AMBER, String("> ") + MENU_ITEMS[i] + " <");
+      } else {
+        drawCenteredText(y, 1, PB_BRIGHT, MENU_ITEMS[i]);
+      }
+    }
+  } else if (uiMode == MODE_TIME) {
+    drawPipFrame("TIME SYNC");
+    drawCenteredText(28, 1, PB_BRIGHT, bleConnected ? "BLE: LINKED" : "BLE: ADV");
+    drawCenteredText(44, 1, PB_AMBER, rfStatus);
+    drawCenteredText(62, 1, PB_MID, rtcOk ? "RTC 0x51: OK" : "RTC 0x51: CHECK");
+    drawCenteredText(78, 1, PB_MID, dstOffsetOneHour ? "OFFSET: +1H (BST)" : "OFFSET: 0H (GMT)");
+    drawCenteredText(98, 1, PB_BRIGHT, "CLK:REQ  L/R:+1H");
+  } else if (uiMode == MODE_SYS) {
+    drawPipFrame("SYS INFO");
+    char b1[24], b2[24], b3[24], b4[24];
+    snprintf(b1, sizeof(b1), "BAT: %d%% %.2fV", batteryPercent(vbat), vbat);
+    snprintf(b2, sizeof(b2), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
+    snprintf(b3, sizeof(b3), "RTC:%s UP:%lus", rtcOk ? "OK" : "NO", (unsigned long)(now / 1000));
+    snprintf(b4, sizeof(b4), "BL:%u%% %s", BRIGHT_PCTS[brightnessIdx], vibEnabled ? "VIB:ON" : "VIB:OFF");
+    drawCenteredText(27, 1, PB_AMBER, b1);
+    drawCenteredText(45, 1, PB_BRIGHT, b2);
+    drawCenteredText(63, 1, PB_MID, b3);
+    drawCenteredText(81, 1, PB_BRIGHT, b4);
+    drawCenteredText(106, 1, PB_MID, "BACK: STAT");
+  } else if (uiMode == MODE_RF_MENU) {
+    drawPipFrame("RF TOOLS");
+    for (int i = 0; i < RF_COUNT; i++) {
+      int y = 30 + i * 19;
+      if (i == rfCursor) {
+        gfx->fillRect(10, y - 2, 108, 14, PB_DIM);
+        drawCenteredText(y, 1, PB_AMBER, String("[") + RF_ITEMS[i] + "]");
+      } else {
+        drawCenteredText(y, 1, PB_BRIGHT, RF_ITEMS[i]);
+      }
+    }
+  } else if (uiMode == MODE_RF_RUN) {
+    drawPipFrame(RF_ITEMS[rfCursor]);
+    drawCenteredText(25, 1, PB_AMBER, rfStatus);
+    if (rfCursor == 3) {
+      char s1[24], s2[24];
+      snprintf(s1, sizeof(s1), "LAST WIFI: %d", lastWifiCount);
+      snprintf(s2, sizeof(s2), "LAST BLE : %d", lastBleCount);
+      drawCenteredText(48, 1, PB_BRIGHT, s1);
+      drawCenteredText(66, 1, PB_MID, s2);
+      drawCenteredText(86, 1, PB_BRIGHT, "CLK: BLE SCAN");
+    } else if (scanResults.empty()) {
+      drawCenteredText(58, 1, PB_MID, "CLICK TO EXECUTE");
+    } else {
+      size_t shown = scanResults.size() > 5 ? 5 : scanResults.size();
+      for (size_t i = 0; i < shown; i++) {
+        String line = scanResults[i].label + " " + String(scanResults[i].rssi);
+        drawCenteredText(42 + (int)i * 13, 1, PB_BRIGHT, line);
+      }
+    }
+    drawCenteredText(112, 1, PB_MID, "BACK: RETURN");
+  } else if (uiMode == MODE_ALERTS) {
+    drawPipFrame("ALERT LOG");
+    for (int i = 0; i < 3; i++) {
+      int y = 28 + i * 26;
+      drawCenteredText(y, 1, (i == 0) ? PB_AMBER : PB_MID, alerts[i].title.substring(0, 18));
+      drawCenteredText(y + 11, 1, PB_BRIGHT, alerts[i].body.substring(0, 18));
+    }
+  } else if (uiMode == MODE_OPTIONS) {
+    drawPipFrame("OPTIONS");
+    String lines[5] = {
+      String("VIB: ") + (vibEnabled ? "ON" : "OFF"),
+      String("DIM: ") + BRIGHT_PCTS[brightnessIdx] + "%",
+      String("AUTO: ") + AUTO_OFF_LABELS[autoOffIdx],
+      "REBOOT WATCH",
+      "SHUTDOWN"
+    };
+    for (int i = 0; i < 5; i++) {
+      int y = 27 + i * 16;
+      uint16_t col = (i == 4) ? PB_WARN : ((i == optCursor) ? PB_AMBER : PB_BRIGHT);
+      if (i == optCursor) {
+        gfx->fillRect(10, y - 2, 108, 13, PB_DIM);
+        drawCenteredText(y, 1, col, String("> ") + lines[i] + " <");
+      } else {
+        drawCenteredText(y, 1, col, lines[i]);
+      }
+    }
+  }
+
+  cachedMode = uiMode;
+  uiDirty = false;
+}
+
+static bool pollBtnEdge(BtnState &b, uint32_t now) {
+  bool raw = (digitalRead(b.pin) == HIGH);
+  if (raw != b.lastRaw) {
+    b.lastRaw = raw;
+    b.lastChangeMs = now;
+  }
+  if ((now - b.lastChangeMs) >= 60 && raw != b.stable) {
+    b.stable = raw;
+    if (b.stable) {
+      b.pressedAtMs = now;
+      return true;
+    }
+  }
+  return false;
+}
+
+void setup() {
+  pinMode(BTN_PWR_OFF, OUTPUT);
+  digitalWrite(BTN_PWR_OFF, LOW);
+
+  pinMode(VIBRO_PIN, OUTPUT);
+  digitalWrite(VIBRO_PIN, LOW);
+
+  pinMode(LEVER_LEFT,  INPUT_PULLDOWN);
+  pinMode(LEVER_RIGHT, INPUT_PULLDOWN);
+  pinMode(LEVER_PUSH,  INPUT_PULLDOWN);
+  pinMode(BTN_BACK_PIN, INPUT_PULLDOWN);
+
+  Serial.begin(115200);
+  analogReadResolution(12);
+  analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+
+  loadPrefs();
+  applyBacklightSolid(false);
+
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  readRtcToSystemTime();
+
+  pinMode(TFT_RST_PIN, OUTPUT);
+  digitalWrite(TFT_RST_PIN, LOW);
+  delay(120);
+  digitalWrite(TFT_RST_PIN, HIGH);
+  delay(240);
+
+  bus->begin(8000000);
+  gfx->begin(8000000);
+  gfx->displayOn();
+  gfx->invertDisplay(true);
+
+  playBootAnimation();
+  setupBle();
+
+  lastActivityMs = millis();
+  uiDirty = true;
+  renderUi(millis());
+}
+
+void loop() {
+  uint32_t now = millis();
+
+  if (vibroOffMs != 0 && (int32_t)(now - vibroOffMs) >= 0) {
+    digitalWrite(VIBRO_PIN, LOW);
+    vibroOffMs = 0;
+  }
+
+  uint32_t timeout = AUTO_OFF_MS[autoOffIdx];
+  if (!screenSleeping && timeout > 0 && (now - lastActivityMs >= timeout)) {
+    applyBacklightSolid(false);
+  }
+
+  if (pollBtnEdge(btnLeft, now)) {
+    wakeAndTouch(now);
+    pulseVibro(20);
+    if (uiMode == MODE_MENU) menuCursor = (menuCursor + MENU_COUNT - 1) % MENU_COUNT;
+    else if (uiMode == MODE_RF_MENU) rfCursor = (rfCursor + RF_COUNT - 1) % RF_COUNT;
+    else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 4) % 5;
+    else if (uiMode == MODE_TIME) { dstOffsetOneHour = !dstOffsetOneHour; savePrefs(); }
+    else uiMode = MODE_MENU;
+    uiDirty = true;
+  }
+
+  if (pollBtnEdge(btnRight, now)) {
+    wakeAndTouch(now);
+    pulseVibro(20);
+    if (uiMode == MODE_MENU) menuCursor = (menuCursor + 1) % MENU_COUNT;
+    else if (uiMode == MODE_RF_MENU) rfCursor = (rfCursor + 1) % RF_COUNT;
+    else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 1) % 5;
+    else if (uiMode == MODE_TIME) { dstOffsetOneHour = !dstOffsetOneHour; savePrefs(); }
+    else uiMode = MODE_RF_MENU;
+    uiDirty = true;
+  }
+
+  if (pollBtnEdge(btnPush, now)) {
+    wakeAndTouch(now);
+    pulseVibro(30);
+    if (uiMode == MODE_WATCH) {
+      uiMode = MODE_MENU;
+    } else if (uiMode == MODE_MENU) {
+      if (menuCursor == 0) uiMode = MODE_WATCH;
+      else if (menuCursor == 1) uiMode = MODE_TIME;
+      else if (menuCursor == 2) uiMode = MODE_SYS;
+      else if (menuCursor == 3) uiMode = MODE_RF_MENU;
+      else if (menuCursor == 4) uiMode = MODE_ALERTS;
+      else if (menuCursor == 5) uiMode = MODE_OPTIONS;
+    } else if (uiMode == MODE_TIME) {
+      sendBleTx("time_req;");
+      rfStatus = "SENT time_req";
+    } else if (uiMode == MODE_RF_MENU) {
+      uiMode = MODE_RF_RUN;
+      if (rfCursor == 0) { scanResults.clear(); runWifiScan(); }
+      else if (rfCursor == 1) { scanResults.clear(); runBleScan(); }
+      else if (rfCursor == 2 && scanResults.empty()) runBleScan();
+      else if (rfCursor == 3) rfStatus = "LAST COUNTS";
+    } else if (uiMode == MODE_RF_RUN) {
+      if (rfCursor == 0) { scanResults.clear(); runWifiScan(); }
+      else if (rfCursor == 1 || rfCursor == 2 || rfCursor == 3) { scanResults.clear(); runBleScan(); }
+    } else if (uiMode == MODE_OPTIONS) {
+      if (optCursor == 0) { vibEnabled = !vibEnabled; savePrefs(); pulseVibro(45); }
+      else if (optCursor == 1) { brightnessIdx = (brightnessIdx + 1) % BRIGHT_COUNT; savePrefs(); applyBacklightSolid(true); }
+      else if (optCursor == 2) { autoOffIdx = (autoOffIdx + 1) % AUTO_OFF_COUNT; savePrefs(); }
+      else if (optCursor == 3) { pulseVibro(60); delay(80); ESP.restart(); }
+      else if (optCursor == 4) { shutdownHardware(); }
+    }
+    uiDirty = true;
+  }
+
+  if (pollBtnEdge(btnBack, now)) {
+    wakeAndTouch(now);
+    pulseVibro(20);
+    if (uiMode == MODE_RF_RUN) uiMode = MODE_RF_MENU;
+    else if (uiMode != MODE_WATCH) uiMode = MODE_WATCH;
+    else uiMode = MODE_MENU;
+    uiDirty = true;
+  }
+
+  if (btnBack.stable && (now - btnBack.pressedAtMs >= 1500)) {
+    shutdownHardware();
+  }
+
+  if (now - lastTickMs >= 90) {
+    renderUi(now);
+    lastTickMs = now;
+  }
+  delay(10);
+}
