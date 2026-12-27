@@ -38,7 +38,7 @@ static bool oldBleConnected = false;
 static bool timeSynced = false;
 
 static String rxBuffer = "";
-static String lastRxRaw = "";
+static String lastRxHex = "";
 static String lastNotifTitle = "NO ALERTS";
 static String lastNotifBody  = "";
 static uint32_t notifAlertUntil = 0;
@@ -55,6 +55,17 @@ static void setBacklight(bool on) {
 
 static float readBatteryVolts() {
   return (analogReadMilliVolts(BAT_ADC_PIN) / 1000.0f) * 2.0f;
+}
+
+static String bytesToHex(const uint8_t *data, size_t len) {
+  static const char *hex = "0123456789ABCDEF";
+  String out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; i++) {
+    out += hex[(data[i] >> 4) & 0x0F];
+    out += hex[data[i] & 0x0F];
+  }
+  return out;
 }
 
 static String extractJsonField(const String &json, const char *key) {
@@ -82,7 +93,6 @@ static void handleBlePacket(const String &raw) {
   line.trim();
   if (line.length() == 0) return;
 
-  lastRxRaw = line;
   Serial.printf("BLE RX: %s\n", line.c_str());
 
   int tIdx = line.indexOf("setTime(");
@@ -141,8 +151,10 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
     NimBLEAttValue val = pCharacteristic->getValue();
     if (val.size() == 0) return;
 
+    lastRxHex = bytesToHex(val.data(), val.size());
+    Serial.printf("BLE HEX (%u): %s\n", (unsigned)val.size(), lastRxHex.c_str());
+
     String chunk(reinterpret_cast<const char *>(val.data()), val.size());
-    Serial.printf("BLE CHUNK (%u): %s\n", (unsigned)chunk.length(), chunk.c_str());
     handleBlePacket(chunk);
 
     for (size_t i = 0; i < chunk.length(); i++) {
@@ -233,7 +245,7 @@ static void drawPage() {
     gfx->setCursor(8, 48);
     gfx->printf("HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
     gfx->setCursor(8, 64);
-    gfx->printf("RX  : %s", lastRxRaw.length() ? lastRxRaw.substring(0, 12).c_str() : "NONE");
+    gfx->printf("HEX : %s", lastRxHex.length() ? lastRxHex.substring(0, 12).c_str() : "NONE");
   } else {
     gfx->setTextSize(1);
     gfx->setTextColor(PIP_AMBER, PIP_BG);
