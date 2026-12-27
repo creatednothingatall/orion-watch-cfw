@@ -12,8 +12,7 @@
 #include <cstdlib>
 #include <vector>
 
-// Confirmed Orion Watch display, battery, RTC & radio pins (schematic v1.0)
-static constexpr int TFT_BL_PIN   = 36; // Active-low backlight
+static constexpr int TFT_BL_PIN   = 36;
 static constexpr int TFT_RST_PIN  = 17;
 static constexpr int TFT_DC_PIN   = 18;
 static constexpr int TFT_MOSI     = 19;
@@ -23,18 +22,15 @@ static constexpr int I2C_SDA_PIN  = 8;
 static constexpr int I2C_SCL_PIN  = 9;
 static constexpr uint8_t PCF8563_ADDR = 0x51;
 
-// Adjust if your hardware divider differs from 2.0f
 static constexpr float BAT_DIVIDER = 2.0f;
 
-// Confirmed Orion Watch button, power & haptic pins (schematic v1.0)
-static constexpr int BTN_BACK_PIN   = 14; // SW4: Back / Power (active-HIGH)
-static constexpr int BTN_PWR_OFF    = 21; // Disabled for safety
-static constexpr int VIBRO_PIN      = 37; // Vibration motor drive
-static constexpr int LEVER_RIGHT    = 38; // Jog wheel direction 1 (active-HIGH)
-static constexpr int LEVER_PUSH     = 39; // Jog wheel click (active-HIGH)
-static constexpr int LEVER_LEFT     = 40; // Jog wheel direction 2 (active-HIGH)
+static constexpr int BTN_BACK_PIN   = 14;
+static constexpr int BTN_PWR_OFF    = 21;
+static constexpr int VIBRO_PIN      = 37;
+static constexpr int LEVER_RIGHT    = 38;
+static constexpr int LEVER_PUSH     = 39;
+static constexpr int LEVER_LEFT     = 40;
 
-// Nordic UART Service UUIDs
 #define SERVICE_UUID           "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 #define CHARACTERISTIC_UUID_RX "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 #define CHARACTERISTIC_UUID_TX "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
@@ -42,7 +38,6 @@ static constexpr int LEVER_LEFT     = 40; // Jog wheel direction 2 (active-HIGH)
 static const char *const DEVICE_NAME = "CircuitMess Orion Watch";
 static const char *const UK_TZ       = "GMT0BST,M3.5.0/1,M10.5.0";
 
-// Pip-Boy 3000 RGB565 palette
 static constexpr uint16_t PB_BG      = 0x0000;
 static constexpr uint16_t PB_BRIGHT  = 0x07E0;
 static constexpr uint16_t PB_MID     = 0x0540;
@@ -445,7 +440,7 @@ static bool syncNtpOverWifi(const String &ssid, const String &pass, bool showScr
     while ((millis() - ntpStart) < 12000) {
       if (esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
         time_t nowEpoch = time(nullptr);
-        if (nowEpoch >= 1735689600) { // >= 2025-01-01 UTC
+        if (nowEpoch >= 1735689600) {
           bool savedRtc = writeRtcEpoch(nowEpoch);
           timeSynced = true;
           rfStatus = savedRtc ? "NTP+RTC SYNCED" : "NTP OK (NO RTC)";
@@ -1069,4 +1064,42 @@ void loop() {
         runWifiScan();
         wifiPickCursor = 0;
         uiMode = MODE_WIFI_PICK;
-      } else if (optCursor == 
+      } else if (optCursor == 1) {
+        autoNtpOnBoot = !autoNtpOnBoot;
+        savePrefs();
+      } else if (optCursor == 2) {
+        vibEnabled = !vibEnabled;
+        savePrefs();
+        pulseVibro(45);
+      } else if (optCursor == 3) {
+        pulseVibro(60);
+        delay(80);
+        ESP.restart();
+      } else if (optCursor == 4) {
+        shutdownHardware();
+      }
+    }
+    uiDirty = true;
+  }
+
+  if (pollBtnEdge(btnBack, now)) {
+    wakeAndTouch(now);
+    pulseVibro(20);
+    if (uiMode == MODE_WIFI_PASS) uiMode = MODE_WIFI_PICK;
+    else if (uiMode == MODE_WIFI_PICK) uiMode = MODE_OPTIONS;
+    else if (uiMode == MODE_RF_RUN) uiMode = MODE_RF_MENU;
+    else if (uiMode != MODE_WATCH) uiMode = MODE_WATCH;
+    else uiMode = MODE_MENU;
+    uiDirty = true;
+  }
+
+  if (btnBack.stable && (now - btnBack.pressedAtMs >= 1500)) {
+    shutdownHardware();
+  }
+
+  if (now - lastTickMs >= 90) {
+    renderUi(now);
+    lastTickMs = now;
+  }
+  delay(10);
+}
