@@ -25,11 +25,6 @@ static constexpr int LEVER_RIGHT    = 38; // Jog wheel direction 1 (active-HIGH)
 static constexpr int LEVER_PUSH     = 39; // Jog wheel click (active-HIGH)
 static constexpr int LEVER_LEFT     = 40; // Jog wheel direction 2 (active-HIGH)
 
-// LEDC PWM config for active-low TFT backlight
-static constexpr int BL_PWM_CH      = 0;
-static constexpr int BL_PWM_FREQ    = 5000;
-static constexpr int BL_PWM_RES     = 8; // 0..255
-
 // Nordic UART Service UUIDs
 #define SERVICE_UUID           "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 #define CHARACTERISTIC_UUID_RX "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
@@ -139,11 +134,16 @@ static bool uiDirty = true;
 static uint32_t lastTickMs = 0;
 static uint32_t lastRadarMs = 0;
 static float radarAngle = 0.0f;
+
+// Watch partial-redraw cache
+static UiMode cachedMode = (UiMode)-1;
 static int cachedMin = -1;
-static int cachedSec = -1;
+static int cachedHour = -1;
+static int cachedDay = -1;
+static bool cachedSynced = false;
+static bool cachedBle = false;
 static float cachedVolts = -1.0f;
 
-// Non-blocking haptic pulse
 static uint32_t vibroOffMs = 0;
 
 struct BtnState {
@@ -189,23 +189,16 @@ static void pulseVibro(uint16_t ms = 35) {
   vibroOffMs = millis() + ms;
 }
 
-static void applyBacklightPwm(bool on) {
-  uint8_t duty = 0;
-  if (on) {
-    uint8_t pct = BRIGHT_PCTS[brightnessIdx];
-    uint8_t mapped = (uint8_t)((pct * 255) / 100);
-    duty = 255 - mapped; // Active-low backlight
-  } else {
-    duty = 255; // OFF
-  }
-  ledcWrite(BL_PWM_CH, duty);
+static void applyBacklightSolid(bool on) {
+  pinMode(TFT_BL_PIN, OUTPUT);
+  digitalWrite(TFT_BL_PIN, on ? LOW : HIGH); // Active-low backlight
   screenSleeping = !on;
 }
 
 static void wakeAndTouch(uint32_t now) {
   lastActivityMs = now;
   if (screenSleeping) {
-    applyBacklightPwm(true);
+    applyBacklightSolid(true);
     uiDirty = true;
   }
 }
@@ -214,7 +207,7 @@ static void shutdownHardware() {
   pulseVibro(120);
   delay(140);
   digitalWrite(VIBRO_PIN, LOW);
-  applyBacklightPwm(false);
+  applyBacklightSolid(false);
   digitalWrite(BTN_PWR_OFF, HIGH);
   delay(500);
 }
@@ -262,6 +255,7 @@ static void drawBatteryBar(int y, float v) {
   int segW = 16;
   int gap = 3;
 
+  gfx->fillRect(startX - 3, y - 3, (segW + gap) * 5 + 6, 14, PB_BG);
   gfx->drawRect(startX - 2, y - 2, (segW + gap) * 5 + 1, 12, PB_MID);
   gfx->fillRect(startX + (segW + gap) * 5 - 1, y + 1, 3, 6, PB_MID);
 
@@ -495,11 +489,11 @@ static void setupBle() {
 }
 
 static void playBootAnimation() {
-  applyBacklightPwm(false);
+  applyBacklightSolid(false);
   gfx->fillScreen(PB_BG);
   gfx->drawRoundRect(2, 2, 124, 124, 6, PB_BRIGHT);
   drawCenteredText(20, 2, PB_BRIGHT, "DIONOS");
-  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.0");
+  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.1");
 
   for (int i = 0; i <= 100; i += 10) {
     int barW = (104 * i) / 100;
@@ -511,7 +505,7 @@ static void playBootAnimation() {
     drawCenteredText(94, 1, PB_MID, buf);
     delay(55);
   }
-  applyBacklightPwm(true);
+  applyBacklightSolid(true);
   pulseVibro(50);
   delay(300);
 }
@@ -524,8 +518,9 @@ static void renderUi(uint32_t now) {
   float vbat = readBatteryVolts();
 
   if (uiMode == MODE_HACK_RUN && hackCursor == 3) {
-    if (uiDirty) {
+    if (uiDirty || cachedMode != uiMode) {
       drawPipFrame("RSSI RADAR");
+      cachedMode = uiMode;
       uiDirty = false;
     }
     if (now - lastRadarMs >= 90) {
@@ -536,37 +531,58 @@ static void renderUi(uint32_t now) {
   }
 
   if (uiMode == MODE_WATCH) {
-    if (!uiDirty && t->tm_min == cachedMin && t->tm_sec == cachedSec && fabsf(vbat - cachedVolts) < 0.05f) {
-      return;
+    bool frameChanged = uiDirty || (cachedMode != MODE_WATCH);
+    bool voltsChanged = (cachedVolts < 0.0f) || (fabsf(vbat - cachedVolts) >= 0.08f);
+    bool timeChanged  = (t->tm_min != cachedMin) || (t->tm_hour != cachedHour) || (t->tm_mday != cachedDay);
+    bool stateChanged = (timeSynced != cachedSynced) || (bleConnected != cachedBle);
+
+    if (!frameChanged && !voltsChanged && !timeChanged && !stateChanged) return;
+
+    if (frameChanged) {
+      drawPipFrame("DIONOS STAT");
+      drawCenteredText(111, 1, PB_MID, bleConnected ? "BLE:LINKED  CLK:MENU" : "BLE:SCAN    CLK:MENU");
     }
-    drawPipFrame("DIONOS STAT");
 
-    char timeBuf[8];
-    snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", t->tm_hour, t->tm_min);
-    drawCenteredText(29, 3, PB_BRIGHT, timeBuf);
+    if (frameChanged || timeChanged) {
+      gfx->fillRect(8, 26, 112, 30, PB_BG);
+      char timeBuf[8];
+      snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", t->tm_hour, t->tm_min);
+      drawCenteredText(29, 3, PB_BRIGHT, timeBuf);
 
-    static const char *const DAYS[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
-    char dateBuf[24];
-    snprintf(dateBuf, sizeof(dateBuf), "%s %02d/%02d/%04d",
-             DAYS[t->tm_wday % 7], t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
-    drawCenteredText(61, 1, PB_MID, dateBuf);
+      gfx->fillRect(8, 59, 112, 13, PB_BG);
+      static const char *const DAYS[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+      char dateBuf[24];
+      snprintf(dateBuf, sizeof(dateBuf), "%s %02d/%02d/%04d",
+               DAYS[t->tm_wday % 7], t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
+      drawCenteredText(61, 1, PB_MID, dateBuf);
+    }
 
-    drawBatteryBar(77, vbat);
+    if (frameChanged || voltsChanged) {
+      drawBatteryBar(77, vbat);
+    }
 
-    char batBuf[24];
-    snprintf(batBuf, sizeof(batBuf), "%.2fV %d%% %s", vbat, batteryPercent(vbat), timeSynced ? "BLE" : "LOC");
-    drawCenteredText(93, 1, PB_AMBER, batBuf);
+    if (frameChanged || voltsChanged || stateChanged) {
+      gfx->fillRect(8, 91, 112, 14, PB_BG);
+      char batBuf[24];
+      snprintf(batBuf, sizeof(batBuf), "%.2fV %d%% %s", vbat, batteryPercent(vbat), timeSynced ? "BLE" : "LOC");
+      drawCenteredText(93, 1, PB_AMBER, batBuf);
 
-    drawCenteredText(111, 1, PB_MID, bleConnected ? "BLE:LINKED  CLK:MENU" : "BLE:SCAN    CLK:MENU");
+      gfx->fillRect(6, 109, 116, 12, PB_BG);
+      drawCenteredText(111, 1, PB_MID, bleConnected ? "BLE:LINKED  CLK:MENU" : "BLE:SCAN    CLK:MENU");
+    }
 
+    cachedMode = MODE_WATCH;
     cachedMin = t->tm_min;
-    cachedSec = t->tm_sec;
+    cachedHour = t->tm_hour;
+    cachedDay = t->tm_mday;
+    cachedSynced = timeSynced;
+    cachedBle = bleConnected;
     cachedVolts = vbat;
     uiDirty = false;
     return;
   }
 
-  if (!uiDirty) return;
+  if (!uiDirty && cachedMode == uiMode) return;
 
   if (uiMode == MODE_MENU) {
     drawPipFrame("PIP MENU");
@@ -647,6 +663,7 @@ static void renderUi(uint32_t now) {
     }
   }
 
+  cachedMode = uiMode;
   uiDirty = false;
 }
 
@@ -656,7 +673,7 @@ static bool pollBtnEdge(BtnState &b, uint32_t now) {
     b.lastRaw = raw;
     b.lastChangeMs = now;
   }
-  if ((now - b.lastChangeMs) >= 25 && raw != b.stable) {
+  if ((now - b.lastChangeMs) >= 60 && raw != b.stable) {
     b.stable = raw;
     if (b.stable) {
       b.pressedAtMs = now;
@@ -683,10 +700,7 @@ void setup() {
   analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
 
   loadPrefs();
-
-  ledcSetup(BL_PWM_CH, BL_PWM_FREQ, BL_PWM_RES);
-  ledcAttachPin(TFT_BL_PIN, BL_PWM_CH);
-  applyBacklightPwm(false);
+  applyBacklightSolid(false);
 
   pinMode(TFT_RST_PIN, OUTPUT);
   digitalWrite(TFT_RST_PIN, LOW);
@@ -694,8 +708,8 @@ void setup() {
   digitalWrite(TFT_RST_PIN, HIGH);
   delay(240);
 
-  bus->begin(12000000);
-  gfx->begin(12000000);
+  bus->begin(8000000);
+  gfx->begin(8000000);
   gfx->displayOn();
   gfx->invertDisplay(true);
 
@@ -717,7 +731,7 @@ void loop() {
 
   uint32_t timeout = AUTO_OFF_MS[autoOffIdx];
   if (!screenSleeping && timeout > 0 && (now - lastActivityMs >= timeout)) {
-    applyBacklightPwm(false);
+    applyBacklightSolid(false);
   }
 
   if (pollBtnEdge(btnLeft, now)) {
@@ -771,7 +785,7 @@ void loop() {
       else if (hackCursor == 2) applySpoofIdentity();
     } else if (uiMode == MODE_OPTIONS) {
       if (optCursor == 0) { vibEnabled = !vibEnabled; savePrefs(); pulseVibro(45); }
-      else if (optCursor == 1) { brightnessIdx = (brightnessIdx + 1) % BRIGHT_COUNT; savePrefs(); applyBacklightPwm(true); }
+      else if (optCursor == 1) { brightnessIdx = (brightnessIdx + 1) % BRIGHT_COUNT; savePrefs(); applyBacklightSolid(true); }
       else if (optCursor == 2) { autoOffIdx = (autoOffIdx + 1) % AUTO_OFF_COUNT; savePrefs(); }
       else if (optCursor == 3) { pulseVibro(60); delay(80); ESP.restart(); }
       else if (optCursor == 4) { shutdownHardware(); }
