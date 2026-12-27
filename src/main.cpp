@@ -10,6 +10,8 @@
 #include <Wire.h>
 #include <esp_sntp.h>
 #include <esp_wifi.h>
+#include <lwip/etharp.h>
+#include <lwip/netif.h>
 #include <sys/time.h>
 #include <time.h>
 #include <algorithm>
@@ -54,7 +56,7 @@ static uint32_t lastActivity = 0, lastTick = 0, vibroOffAt = 0;
 
 static const char *MENU[] = {"STAT FACE","CLOCKS","PHONE","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","FIND PHONE","OPTIONS"};
 static const char *CLOCKS[] = {"TIMER","STOPWATCH","ALARM"};
-static const char *RF[] = {"WIFI SCAN","BLE SCAN","RSSI RADAR","CHAN GRAPH","GW PORTS","TRACKERS","DEAUTH WATCH","WARDRIVE","RF SUMMARY"};
+static const char *RF[] = {"WIFI SCAN","BLE SCAN","RSSI RADAR","CHAN GRAPH","GW PORTS","TRACKERS","DEAUTH WATCH","WARDRIVE","HANDSHAKE","GATT EXPLORE","ROGUE AP","ARP WATCH","BANNERS","PROBE SNIFF","RF SUMMARY"};
 template <size_t N> static constexpr int countOf(const char *const (&)[N]) { return (int)N; }
 static int menuCur = 0, clockCur = 0, rfCur = 0, optCur = 0, wifiCur = 0, rfListCur = 0;
 static int cachedCursor = -1, cachedStateKey = -1;
@@ -67,6 +69,7 @@ static const char *VIB_STR_L[] = {"LOW","MED","HIGH"};
 static const char *BRIGHT_L[] = {"LOW","MED","HIGH","MAX"};
 static uint32_t rfHoverSince = 0;
 static int rfHoverCur = -1, rfDescScroll = -1;
+static bool rfDescActive = false;
 static const char *RF_DESC[] = {
  "Lists nearby Wi-Fi networks, strongest first, with channel and signal. Click a network for full detail.",
  "Lists nearby Bluetooth devices, strongest first, with signal strength. Unnamed devices show their address.",
@@ -76,6 +79,12 @@ static const char *RF_DESC[] = {
  "Sweeps for AirTag, Tile and SmartTag style trackers nearby. Buzzes if it finds one.",
  "Listens for deauthentication frames that kick devices off Wi-Fi. Lots of them may mean an attack on your network.",
  "Scans and logs new Wi-Fi networks to flash with time, channel and signal, building a survey as you walk.",
+ "Listens for WPA handshake frames when a device joins Wi-Fi. Shows what an attacker could collect from your network.",
+ "Connects to a Bluetooth device you pick and lists its services and characteristics. Click one to read its value.",
+ "Looks for a second access point using your network name with a different hardware address, the evil twin trick.",
+ "Joins your Wi-Fi and checks your router hardware address has not changed, which would suggest a man in the middle.",
+ "Connects to open ports on your own router and shows the banner each service sends back, fingerprinting what runs there.",
+ "Listens for phones asking for networks they remember. Shows the names devices nearby are shouting for.",
  "Summary of your last Wi-Fi and Bluetooth scans. Click to run a fresh Bluetooth scan."};
 
 static String savedSsid, savedPass, selectedSsid, enteredPass, rfStatus = "READY";
@@ -120,6 +129,11 @@ static int wxTempC = 999, wxHum = -1, phoneBatt = -1;
 static bool musPlaying = false;
 static volatile int deauthCount = 0;
 static int wardriveTotal = 0;
+static volatile int eapolCount = 0;
+static char probeNames[8][33];
+static volatile int probeFound = 0;
+static bool gattStage = false;  // false = pick device, true = browsing chars
+static String gattAddr;
 
 // ---------- small helpers ----------
 static int wrap(int v, int n) { return (v % n + n) % n; }
@@ -324,7 +338,7 @@ static void runBleScan() {
     const NimBLEAdvertisedDevice *d = r.getDevice(i);
     String name = d->getName().c_str();
     if (!name.length()) name = d->getAddress().toString().c_str();
-    scans.push_back({name.substring(0, 12), name, d->getRSSI(), 0});
+    scans.push_back({name.substring(0, 12), name, d->getRSSI(), 0, d->getAddress().toString().c_str(), 0});
   }
   scan->clearResults(); sortScans();
   if ((int)scans.size() > 12) scans.resize(12);
@@ -434,6 +448,211 @@ static void runWardrive() {
   prefs.putString("log", log); prefs.putInt("total", wardriveTotal);
   prefs.end();
   rfStatus = String("LOGGED TOTAL: ") + wardriveTotal;
+  uiDirty = true;
+}
+
+static void IRAM_ATTR eapolCb(void *buf, wifi_promiscuous_pkt_type_t type) {
+  if (type != WIFI_PKT_DATA) return;
+  const wifi_promiscuous_pkt_t *p = (const wifi_promiscuous_pkt_t *)buf;
+  int len = p->rx_ctrl.sig_len;
+  for (int i = 24; i + 1 < len && i < 80; i++)
+    if (p->payload[i] == 0x88 && p->payload[i + 1] == 0x8E) { eapolCount++; return; }
+}
+static void sniffChannels(void (*cb)(void *, wifi_promiscuous_pkt_type_t), int secsEach) {
+  if (bleInit) NimBLEDevice::getAdvertising()->stop();
+  WiFi.mode(WIFI_STA); WiFi.disconnect();
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_promiscuous_rx_cb(cb);
+  const int chans[3] = {1, 6, 11};
+  for (int i = 0; i < 3; i++) {
+    esp_wifi_set_channel(chans[i], WIFI_SECOND_CHAN_NONE);
+    delay(secsEach * 1000);
+  }
+  esp_wifi_set_promiscuous(false);
+  radioOff();
+}
+static void runHandshake() {
+  scans.clear(); eapolCount = 0;
+  frame("HANDSHAKE"); centre(50, 1, AMBER, "LISTENING 12S...");
+  centre(66, 1, MID, "JOIN A DEVICE TO");
+  centre(78, 1, MID, "YOUR WIFI NOW");
+  sniffChannels(&eapolCb, 4);
+  rfStatus = String("EAPOL FRAMES: ") + eapolCount;
+  if (eapolCount >= 2) pulseVibro(250);
+  uiDirty = true;
+}
+static void IRAM_ATTR probeCb(void *buf, wifi_promiscuous_pkt_type_t type) {
+  if (type != WIFI_PKT_MGMT) return;
+  const wifi_promiscuous_pkt_t *p = (const wifi_promiscuous_pkt_t *)buf;
+  if (p->payload[0] != 0x40) return;  // probe request
+  int len = p->rx_ctrl.sig_len;
+  if (len < 26 || p->payload[24] != 0) return;  // SSID IE first
+  int sl = p->payload[25];
+  if (sl < 1 || sl > 32 || 26 + sl > len) return;
+  char name[33];
+  memcpy(name, p->payload + 26, sl); name[sl] = 0;
+  for (int i = 0; i < probeFound; i++)
+    if (strcmp(probeNames[i], name) == 0) return;
+  if (probeFound < 8) { strcpy(probeNames[probeFound], name); probeFound++; }
+}
+static void runProbeSniff() {
+  scans.clear(); probeFound = 0;
+  memset(probeNames, 0, sizeof(probeNames));
+  frame("PROBE SNIFF"); centre(56, 1, AMBER, "LISTENING 9S...");
+  sniffChannels(&probeCb, 3);
+  for (int i = 0; i < probeFound; i++)
+    scans.push_back({String(probeNames[i]).substring(0, 12), probeNames[i], 0, 0, "", 0});
+  rfListCur = 0;
+  rfStatus = String("SSIDS HEARD: ") + probeFound;
+  pulseVibro(45); uiDirty = true;
+}
+static void runRogueAp() {
+  runWifiScan();  // strongest per SSID, so rescan raw for duplicates
+  std::vector<Scan> dups;
+  if (bleInit) NimBLEDevice::getAdvertising()->stop();
+  WiFi.mode(WIFI_STA); WiFi.disconnect();
+  int n = WiFi.scanNetworks(false, true);
+  for (int i = 0; i < n; i++) {
+    for (int j = i + 1; j < n; j++) {
+      if (WiFi.SSID(i) == WiFi.SSID(j) && WiFi.SSID(i).length() &&
+          WiFi.BSSIDstr(i) != WiFi.BSSIDstr(j)) {
+        bool seen = false;
+        for (auto &d : dups) if (d.bssid == WiFi.BSSIDstr(j)) seen = true;
+        if (!seen) dups.push_back({WiFi.SSID(j).substring(0, 12), WiFi.SSID(j),
+                                   WiFi.RSSI(j), WiFi.channel(j), WiFi.BSSIDstr(j), 0});
+      }
+    }
+  }
+  WiFi.scanDelete(); radioOff();
+  scans = dups; rfListCur = 0;
+  rfStatus = dups.empty() ? "NO DUPLICATE SSIDS"
+                          : String("DUP SSIDS: ") + (int)dups.size();
+  if (!dups.empty()) pulseVibro(250);
+  uiDirty = true;
+}
+static String gatewayMac() {
+  IPAddress gw = WiFi.gatewayIP();
+  WiFiClient c; c.connect(gw, 80, 800); c.stop();  // populate ARP cache
+  delay(300);
+  for (int i = 0; i < ARP_TABLE_SIZE; i++) {
+    ip4_addr_t *ip; netif *nif; eth_addr *mac;
+    if (etharp_get_entry(i, &ip, &nif, &mac) && ip &&
+        ip4_addr1(ip) == gw[0] && ip4_addr2(ip) == gw[1] &&
+        ip4_addr3(ip) == gw[2] && ip4_addr4(ip) == gw[3]) {
+      char b[18];
+      snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X",
+               mac->addr[0], mac->addr[1], mac->addr[2],
+               mac->addr[3], mac->addr[4], mac->addr[5]);
+      return String(b);
+    }
+  }
+  return "";
+}
+static void runArpWatch() {
+  scans.clear(); rfStatus = "JOINING WIFI..."; uiDirty = true;
+  if (!joinWifi()) { uiDirty = true; return; }
+  String mac = gatewayMac();
+  String gw = WiFi.gatewayIP().toString();
+  radioOff();
+  if (!mac.length()) { rfStatus = "GW MAC NOT FOUND"; uiDirty = true; return; }
+  prefs.begin("dionos", false);
+  String saved = prefs.getString("gwmac", "");
+  if (!saved.length()) { prefs.putString("gwmac", mac); saved = mac; }
+  prefs.end();
+  scans.push_back({"GW " + gw, gw, 0, 0, mac, 0});
+  scans.push_back({mac.substring(0, 12), mac, 0, 0, mac, 0});
+  rfListCur = 0;
+  if (saved == mac) rfStatus = "GW MAC UNCHANGED";
+  else { rfStatus = "GW MAC CHANGED!"; pulseVibro(400); }
+  uiDirty = true;
+}
+static void runBanners() {
+  scans.clear(); gatewayStr = "";
+  rfStatus = "JOINING WIFI..."; uiDirty = true;
+  if (!joinWifi()) { uiDirty = true; return; }
+  IPAddress gw = WiFi.gatewayIP();
+  gatewayStr = gw.toString();
+  static const int PORTS[] = {21,22,23,53,80,443,8080,8443,1900,5000,7547};
+  for (int i = 0; i < 11; i++) {
+    WiFiClient c;
+    if (!c.connect(gw, PORTS[i], 400)) continue;
+    if (PORTS[i] == 80 || PORTS[i] == 8080)
+      c.print("HEAD / HTTP/1.0\r\n\r\n");
+    String banner;
+    uint32_t t0 = millis();
+    while (millis() - t0 < 700) {
+      while (c.available() && banner.length() < 60) {
+        char ch = c.read();
+        if (ch == '\n') { t0 = 0; break; }
+        if (ch >= 32 && ch < 127) banner += ch;
+      }
+      if (!t0) break;
+      delay(20);
+    }
+    c.stop();
+    if (!banner.length()) banner = "(silent)";
+    scans.push_back({String(PORTS[i]) + " " + banner.substring(0, 8),
+                     String(PORTS[i]) + ": " + banner, 0, 0, "", 0});
+  }
+  radioOff(); rfListCur = 0;
+  rfStatus = String("SERVICES: ") + (int)scans.size();
+  pulseVibro(45); uiDirty = true;
+}
+static void runGattPick() {
+  gattStage = false;
+  runBleScan();
+  rfStatus = "PICK DEVICE, CLICK";
+}
+static void runGattBrowse(const String &addr) {
+  gattAddr = addr;
+  frame("GATT EXPLORE"); centre(56, 1, AMBER, "CONNECTING...");
+  NimBLEClient *cl = NimBLEDevice::createClient();
+  if (!cl->connect(NimBLEAddress(addr.c_str(), BLE_ADDR_PUBLIC)) &&
+      !cl->connect(NimBLEAddress(addr.c_str(), BLE_ADDR_RANDOM))) {
+    rfStatus = "CONNECT FAILED";
+    NimBLEDevice::deleteClient(cl);
+    uiDirty = true; return;
+  }
+  scans.clear();
+  for (auto *svc : cl->getServices(true)) {
+    for (auto *chr : svc->getCharacteristics(true)) {
+      String props = String(chr->canRead() ? "R" : "-") +
+                     (chr->canWrite() ? "W" : "-") +
+                     (chr->canNotify() ? "N" : "-");
+      String cu = chr->getUUID().toString().c_str();
+      scans.push_back({cu.substring(0, 8) + " " + props, cu, 0, 0,
+                       svc->getUUID().toString().c_str(), 0});
+      if ((int)scans.size() >= 20) break;
+    }
+    if ((int)scans.size() >= 20) break;
+  }
+  cl->disconnect();
+  NimBLEDevice::deleteClient(cl);
+  gattStage = true; rfListCur = 0;
+  rfStatus = String("CHARS: ") + (int)scans.size() + " CLK=READ";
+  pulseVibro(45); uiDirty = true;
+}
+static void runGattRead() {
+  if (scans.empty() || rfListCur >= (int)scans.size()) return;
+  Scan e = scans[rfListCur];
+  frame("GATT READ"); centre(56, 1, AMBER, "READING...");
+  NimBLEClient *cl = NimBLEDevice::createClient();
+  String val = "CONNECT FAILED";
+  if (cl->connect(NimBLEAddress(gattAddr.c_str(), BLE_ADDR_PUBLIC)) ||
+      cl->connect(NimBLEAddress(gattAddr.c_str(), BLE_ADDR_RANDOM))) {
+    NimBLERemoteService *svc = cl->getService(NimBLEUUID(e.bssid.c_str()));
+    NimBLERemoteCharacteristic *chr =
+        svc ? svc->getCharacteristic(NimBLEUUID(e.full.c_str())) : nullptr;
+    if (chr && chr->canRead()) {
+      std::string v = chr->readValue();
+      val = "";
+      for (char ch : v) val += (ch >= 32 && ch < 127) ? String(ch) : String(".");
+      if (!val.length()) val = "(empty)";
+    } else val = "NOT READABLE";
+    cl->disconnect();
+  }
+  NimBLEDevice::deleteClient(cl);
+  rfStatus = val.substring(0, 20);
   uiDirty = true;
 }
 static bool syncNtp(bool show) {
@@ -770,12 +989,33 @@ static void render(uint32_t now) {
   if (mode == M_MENU)  { drawList("MENU", MENU, countOf(MENU), menuCur, 22, 11, "> ", " <"); return; }
   if (mode == M_CLOCKS){ drawList("CLOCKS", CLOCKS, countOf(CLOCKS), clockCur, 36, 22, "> ", " <"); return; }
   if (mode == M_RF_MENU) {
-    if (rfCur != rfHoverCur) {  // moved: restart hover timer, redraw list
+    if (rfCur != rfHoverCur) {  // moved: restart hover timer
       rfHoverCur = rfCur; rfHoverSince = now; rfDescScroll = -1;
-      cachedMode = (Mode)-1;
+      if (rfDescActive) { cachedMode = (Mode)-1; rfDescActive = false; }
     }
     if (now - rfHoverSince < 2000) {
-      drawList("RF TOOLS", RF, countOf(RF), rfCur, 23, 11, "[", "]");
+      static int lastStart = -1;
+      int total = countOf(RF), vis = 9;
+      int start = constrain(rfCur - 4, 0, max(0, total - vis));
+      auto drawRow = [&](int idx) {
+        bool sel = idx == rfCur;
+        menuRow(23 + (idx - start) * 11, 10, sel ? AMBER : BRIGHT,
+                sel ? String("[") + RF[idx] + "]" : String(RF[idx]), sel);
+      };
+      if (cachedMode != mode) { frame("RF TOOLS"); lastStart = -1; cachedCursor = -1; }
+      if (start != lastStart) {  // window scrolled: repaint rows in place, no clear
+        for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i);
+        gfx->fillRect(56, 20, 16, 9, BG);
+        if (start > 0) centre(20, 1, MID, "^");
+        gfx->fillRect(56, 113, 16, 9, BG);
+        if (start + vis < total) centre(113, 1, MID, "v");
+        lastStart = start; cachedCursor = rfCur;
+      } else if (rfCur != cachedCursor) {  // only the two affected rows
+        if (cachedCursor >= start && cachedCursor < start + vis) drawRow(cachedCursor);
+        drawRow(rfCur);
+        cachedCursor = rfCur;
+      }
+      cachedMode = mode; uiDirty = false;
       return;
     }
     // Hovered 2s+: auto-scrolling description, partial repaint only
@@ -794,6 +1034,7 @@ static void render(uint32_t now) {
     int scroll = 0;
     if (ph >= 1500 && maxScroll > 0)
       scroll = min(maxScroll, 1 + (int)((ph - 1500) / 900));
+    rfDescActive = true;
     if (rfDescScroll == -1) {  // first description frame
       frame(RF[rfCur]);
       centre(112, 1, MID, "L/R:MOVE CLK:RUN");
@@ -988,7 +1229,7 @@ static void render(uint32_t now) {
           gfx->setCursor(x + 1, 96); gfx->print(ch % 10);
         }
         centre(109, 1, MID, "AMBER=1/6/11");
-      } else if (rfCur == 8) {
+      } else if (rfCur == 14) {
         snprintf(b, sizeof(b), "LAST WIFI: %d", lastWifi); centre(48, 1, BRIGHT, b);
         snprintf(b, sizeof(b), "LAST BLE : %d", lastBle); centre(66, 1, MID, b);
         centre(86, 1, BRIGHT, "CLK: BLE SCAN");
@@ -1000,7 +1241,7 @@ static void render(uint32_t now) {
         for (int i = start, row = 0; i < min(total, start + 5); i++, row++) {
           String line = scans[i].label;
           if (rfCur == 0) line += " c" + String(scans[i].channel) + " " + scans[i].rssi;
-          else if (rfCur == 1 || rfCur == 5 || rfCur == 7) line += " " + String(scans[i].rssi);
+          else if (rfCur == 1 || rfCur == 5 || rfCur == 7 || rfCur == 9 || rfCur == 10) line += " " + String(scans[i].rssi);
           centre(42 + row * 13, 1, i == rfListCur ? AMBER : BRIGHT,
                  (i == rfListCur ? ">" : " ") + line);
         }
@@ -1049,13 +1290,19 @@ static void adjustAlarm(int delta) {
 }
 static void runRfTool() {
   if (rfCur == 0) runWifiScan();
-  else if (rfCur == 1 || rfCur == 8) runBleScan();
+  else if (rfCur == 1 || rfCur == 14) runBleScan();
   else if (rfCur == 2) { if (scans.empty()) runBleScan(); }
   else if (rfCur == 3) runChannelScan();
   else if (rfCur == 4) runGatewayPorts();
   else if (rfCur == 5) runTrackerScan();
   else if (rfCur == 6) runDeauthWatch();
   else if (rfCur == 7) runWardrive();
+  else if (rfCur == 8) runHandshake();
+  else if (rfCur == 9) runGattPick();
+  else if (rfCur == 10) runRogueAp();
+  else if (rfCur == 11) runArpWatch();
+  else if (rfCur == 12) runBanners();
+  else if (rfCur == 13) runProbeSniff();
 }
 static void startWifiPick() {
   frame("SCANNING WIFI"); centre(56, 1, BRIGHT, "PLEASE WAIT...");
@@ -1196,6 +1443,11 @@ void loop() {
         case M_RF_MENU: rfHoverCur = -1; mode = M_RF_RUN; runRfTool(); break;
         case M_RF_RUN:
           if (rfCur == 0 && !scans.empty()) mode = M_WIFI_DETAIL;
+          else if (rfCur == 9 && !scans.empty() && !gattStage)
+            runGattBrowse(scans[rfListCur].bssid);
+          else if (rfCur == 9 && gattStage) runGattRead();
+          else if (rfCur == 12 && !scans.empty())
+            rfStatus = scans[rfListCur].full.substring(0, 20);
           else runRfTool();
           break;
         case M_WIFI_DETAIL: runWifiScan(); mode = M_WIFI_DETAIL; break;
