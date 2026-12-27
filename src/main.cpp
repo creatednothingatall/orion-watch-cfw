@@ -378,12 +378,21 @@ static void pushAlert(const String &title, const String &body) {
   pulseVibro(90);
 }
 static String jsonField(const String &j, const char *key) {
-  String pat = String("\"") + key + "\":\"";
+  String pat = String("\"") + key + "\"";
   int s = j.indexOf(pat);
   if (s < 0) return "";
-  s += pat.length();
-  int e = j.indexOf('"', s);
-  return e < 0 ? "" : j.substring(s, e);
+  s = j.indexOf(':', s + pat.length());
+  if (s < 0) return "";
+  s = j.indexOf('"', s);
+  if (s < 0) return "";
+  String out;
+  for (int i = s + 1; i < (int)j.length(); i++) {
+    char c = j[i];
+    if (c == '\' && i + 1 < (int)j.length()) { out += j[++i]; continue; }
+    if (c == '"') break;
+    out += c;
+  }
+  return out;
 }
 static void handleBle(const String &raw) {
   String line = raw; line.trim();
@@ -402,7 +411,14 @@ static void handleBle(const String &raw) {
     applyEpoch((time_t)(v > 100000000000ULL ? v / 1000ULL : v));
     return;
   }
+  if (line.startsWith("GB(")) line = line.substring(3);
+  String type = jsonField(line, "t");
   String title = jsonField(line, "title"), body = jsonField(line, "body");
+  String src = jsonField(line, "src");
+  if (type == "call") { title = "CALL"; body = jsonField(line, "name"); }
+  if (type == "find") { pulseVibro(400); return; }
+  if (!title.length()) title = src;
+  else if (src.length()) body = src + ": " + body;
   if (title.length() || body.length()) {
     pushAlert(title, body); mode = M_ALERTS; uiDirty = true;
   }
@@ -415,7 +431,6 @@ class RxCb : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &) override {
     NimBLEAttValue v = c->getValue();
     String chunk((const char *)v.data(), v.size());
-    if (chunk.indexOf("notify") >= 0 || chunk.indexOf("setTime(") >= 0) handleBle(chunk);
     for (char ch : chunk) {
       if (ch == ';' || ch == '\n' || ch == '\r') {
         if (rxBuf.length()) { handleBle(rxBuf); rxBuf = ""; }
@@ -576,8 +591,8 @@ static void render(uint32_t now) {
       centre(109, 1, MID, mode == M_TIMER ? "BACK:RESET/EXIT" : "BACK:CLOCKS");
       lastBig = lastSub = "";
     }
-    if (big != lastBig) { centre(42, 2, BRIGHT, big); lastBig = big; }
-    if (sub != lastSub) {
+    if (String(big) != lastBig) { centre(42, 2, BRIGHT, big); lastBig = big; }
+    if (String(sub) != lastSub) {
       gfx->fillRect(8, 72, 112, 30, BG);
       centre(74, 1, AMBER, sub);
       centre(94, 1, MID, mode == M_TIMER ? (timerRun ? "CLK:PAUSE" : "L/R:MIN CLK:GO")
