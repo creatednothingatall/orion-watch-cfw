@@ -9,12 +9,21 @@ static constexpr uint16_t COLOR_GREEN = 0x07E0;
 static constexpr uint16_t COLOR_BLUE  = 0x001F;
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(
-  18 /* DC */, -1 /* CS */, 20 /* SCK */, 19 /* MOSI */, GFX_NOT_DEFINED /* MISO */
+  18 /* DC */, GFX_NOT_DEFINED /* CS */, 20 /* SCK */, 19 /* MOSI */, GFX_NOT_DEFINED /* MISO */
 );
 
-// Start with ST7789 240x240 inverted (most common when active-low BL lights the glass)
+// Square ST7789 128x128 with explicit column/row offsets (common on square modules)
 Arduino_GFX *gfx = new Arduino_ST7789(
-  bus, 17 /* RST */, 0 /* rotation */, true /* IPS */, 240 /* width */, 240 /* height */
+  bus,
+  17 /* RST */,
+  0 /* rotation */,
+  true /* IPS */,
+  128 /* width */,
+  128 /* height */,
+  2 /* col_offset1 */,
+  1 /* row_offset1 */,
+  2 /* col_offset2 */,
+  1 /* row_offset2 */
 );
 
 void setup() {
@@ -22,32 +31,31 @@ void setup() {
   delay(800);
 
   pinMode(BL_PIN, OUTPUT);
-  digitalWrite(BL_PIN, LOW); // Backlight ON (active-low)
-  Serial.println("BL=LOW (ON)");
+  digitalWrite(BL_PIN, LOW); // Active-low backlight ON
+  Serial.println("SQ: BL=LOW");
 
   if (!gfx->begin()) {
-    Serial.println("GFX: begin() failed");
+    Serial.println("SQ: begin() failed");
   }
 
-  gfx->invertDisplay(true);
   gfx->fillScreen(COLOR_RED);
-  Serial.println("RED");
-  delay(1500);
+  Serial.println("SQ: RED");
+  delay(1200);
 
   gfx->fillScreen(COLOR_GREEN);
-  Serial.println("GREEN");
-  delay(1500);
+  Serial.println("SQ: GREEN");
+  delay(1200);
 
   gfx->fillScreen(COLOR_BLUE);
-  Serial.println("BLUE");
-  delay(1500);
+  Serial.println("SQ: BLUE");
+  delay(1200);
 
   gfx->fillScreen(COLOR_BLACK);
   gfx->setTextColor(COLOR_WHITE, COLOR_BLACK);
-  gfx->setCursor(20, 110);
-  gfx->setTextSize(3);
+  gfx->setCursor(8, 56);
+  gfx->setTextSize(2);
   gfx->println("ORION OK");
-  Serial.println("DONE");
+  Serial.println("SQ: DONE");
 }
 
 void loop() {
