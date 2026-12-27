@@ -3,19 +3,24 @@
 #include <NimBLEDevice.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <Wire.h>
 #include <esp_system.h>
 #include <sys/time.h>
 #include <time.h>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 
-// Confirmed Orion Watch display & battery pins (schematic v1.0)
+// Confirmed Orion Watch display, battery, RTC & radio pins (schematic v1.0)
 static constexpr int TFT_BL_PIN   = 36; // Active-low backlight
 static constexpr int TFT_RST_PIN  = 17;
 static constexpr int TFT_DC_PIN   = 18;
 static constexpr int TFT_MOSI     = 19;
 static constexpr int TFT_SCK      = 20;
 static constexpr int BAT_ADC_PIN  = 12;
+static constexpr int I2C_SDA_PIN  = 8;
+static constexpr int I2C_SCL_PIN  = 9;
+static constexpr uint8_t PCF8563_ADDR = 0x51;
 
 // Confirmed Orion Watch button, power & haptic pins (schematic v1.0)
 static constexpr int BTN_BACK_PIN   = 14; // SW4: Back / Power (active-HIGH)
@@ -120,12 +125,12 @@ static NimBLECharacteristic *pTxCharacteristic = nullptr;
 static volatile bool bleConnected = false;
 static bool bleInitialized = false;
 static bool timeSynced = false;
+static bool rtcOk = false;
 static bool dstOffsetOneHour = false;
 
-// Persistent settings
 static bool vibEnabled = true;
-static int brightnessIdx = 3; // 100%
-static int autoOffIdx = 2;    // 30S
+static int brightnessIdx = 3;
+static int autoOffIdx = 2;
 static bool screenSleeping = false;
 static uint32_t lastActivityMs = 0;
 
@@ -135,7 +140,6 @@ static uint32_t lastTickMs = 0;
 static uint32_t lastRadarMs = 0;
 static float radarAngle = 0.0f;
 
-// Watch partial-redraw cache
 static UiMode cachedMode = (UiMode)-1;
 static int cachedMin = -1;
 static int cachedHour = -1;
@@ -158,6 +162,77 @@ static BtnState btnLeft  = {LEVER_LEFT,  false, false, 0, 0};
 static BtnState btnRight = {LEVER_RIGHT, false, false, 0, 0};
 static BtnState btnPush  = {LEVER_PUSH,  false, false, 0, 0};
 static BtnState btnBack  = {BTN_BACK_PIN, false, false, 0, 0};
+
+static uint8_t bin2bcd(int val) {
+  return (uint8_t)(((val / 10) << 4) | (val % 10));
+}
+
+static int bcd2bin(uint8_t val) {
+  return (int)(((val >> 4) * 10) + (val & 0x0F));
+}
+
+static time_t utcTmToEpoch(struct tm &tmUtc) {
+  char *prevTz = getenv("TZ");
+  String savedTz = prevTz ? String(prevTz) : "";
+  setenv("TZ", "UTC0", 1);
+  tzset();
+  time_t res = mktime(&tmUtc);
+  if (prevTz) {
+    setenv("TZ", savedTz.c_str(), 1);
+  } else {
+    unsetenv("TZ");
+  }
+  tzset();
+  return res;
+}
+
+static bool writeRtcEpoch(time_t epochSec) {
+  struct tm tmBuf{};
+  gmtime_r(&epochSec, &tmBuf);
+  int year = tmBuf.tm_year + 1900;
+  if (year < 2000) year = 2000;
+
+  Wire.beginTransmission(PCF8563_ADDR);
+  Wire.write(0x02);
+  Wire.write(bin2bcd(tmBuf.tm_sec) & 0x7F);
+  Wire.write(bin2bcd(tmBuf.tm_min) & 0x7F);
+  Wire.write(bin2bcd(tmBuf.tm_hour) & 0x3F);
+  Wire.write(bin2bcd(tmBuf.tm_mday) & 0x3F);
+  Wire.write(tmBuf.tm_wday & 0x07);
+  Wire.write(bin2bcd(tmBuf.tm_mon + 1) & 0x1F);
+  Wire.write(bin2bcd(year % 100));
+  bool ok = (Wire.endTransmission() == 0);
+  if (ok) rtcOk = true;
+  return ok;
+}
+
+static bool readRtcToSystemTime() {
+  Wire.beginTransmission(PCF8563_ADDR);
+  Wire.write(0x02);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(PCF8563_ADDR, (uint8_t)7) != 7) return false;
+
+  uint8_t secRaw = Wire.read();
+  if (secRaw & 0x80) return false;
+
+  struct tm tmBuf{};
+  tmBuf.tm_sec  = bcd2bin(secRaw & 0x7F);
+  tmBuf.tm_min  = bcd2bin(Wire.read() & 0x7F);
+  tmBuf.tm_hour = bcd2bin(Wire.read() & 0x3F);
+  tmBuf.tm_mday = bcd2bin(Wire.read() & 0x3F);
+  tmBuf.tm_wday = bcd2bin(Wire.read() & 0x07);
+  tmBuf.tm_mon  = bcd2bin(Wire.read() & 0x1F) - 1;
+  tmBuf.tm_year = bcd2bin(Wire.read()) + 100;
+
+  time_t utcEpoch = utcTmToEpoch(tmBuf);
+  if (utcEpoch < 1700000000) return false;
+
+  timeval tv{.tv_sec = utcEpoch, .tv_usec = 0};
+  settimeofday(&tv, nullptr);
+  timeSynced = true;
+  rtcOk = true;
+  return true;
+}
 
 static void savePrefs() {
   prefs.begin("dionos", false);
@@ -191,7 +266,7 @@ static void pulseVibro(uint16_t ms = 35) {
 
 static void applyBacklightSolid(bool on) {
   pinMode(TFT_BL_PIN, OUTPUT);
-  digitalWrite(TFT_BL_PIN, on ? LOW : HIGH); // Active-low backlight
+  digitalWrite(TFT_BL_PIN, on ? LOW : HIGH);
   screenSleeping = !on;
 }
 
@@ -273,8 +348,9 @@ static void applyEpochTime(time_t epochSec) {
   if (dstOffsetOneHour) epochSec += 3600;
   timeval tv{.tv_sec = epochSec, .tv_usec = 0};
   settimeofday(&tv, nullptr);
+  bool savedRtc = writeRtcEpoch(epochSec);
   timeSynced = true;
-  hackStatus = "BLE TIME SYNCED";
+  hackStatus = savedRtc ? "RTC+BLE SYNCED" : "BLE SYNC (NO RTC)";
   uiDirty = true;
 }
 
@@ -493,7 +569,7 @@ static void playBootAnimation() {
   gfx->fillScreen(PB_BG);
   gfx->drawRoundRect(2, 2, 124, 124, 6, PB_BRIGHT);
   drawCenteredText(20, 2, PB_BRIGHT, "DIONOS");
-  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.1");
+  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.2");
 
   for (int i = 0; i <= 100; i += 10) {
     int barW = (104 * i) / 100;
@@ -540,7 +616,6 @@ static void renderUi(uint32_t now) {
 
     if (frameChanged) {
       drawPipFrame("DIONOS STAT");
-      drawCenteredText(111, 1, PB_MID, bleConnected ? "BLE:LINKED  CLK:MENU" : "BLE:SCAN    CLK:MENU");
     }
 
     if (frameChanged || timeChanged) {
@@ -564,7 +639,7 @@ static void renderUi(uint32_t now) {
     if (frameChanged || voltsChanged || stateChanged) {
       gfx->fillRect(8, 91, 112, 14, PB_BG);
       char batBuf[24];
-      snprintf(batBuf, sizeof(batBuf), "%.2fV %d%% %s", vbat, batteryPercent(vbat), timeSynced ? "BLE" : "LOC");
+      snprintf(batBuf, sizeof(batBuf), "%.2fV %d%% %s", vbat, batteryPercent(vbat), timeSynced ? (rtcOk ? "RTC" : "BLE") : "LOC");
       drawCenteredText(93, 1, PB_AMBER, batBuf);
 
       gfx->fillRect(6, 109, 116, 12, PB_BG);
@@ -597,15 +672,16 @@ static void renderUi(uint32_t now) {
     }
   } else if (uiMode == MODE_TIME) {
     drawPipFrame("TIME SYNC");
-    drawCenteredText(30, 1, PB_BRIGHT, bleConnected ? "BLE: LINKED" : "BLE: ADV");
-    drawCenteredText(48, 1, PB_AMBER, hackStatus);
-    drawCenteredText(68, 1, PB_MID, dstOffsetOneHour ? "OFFSET: +1H (BST)" : "OFFSET: 0H (GMT)");
-    drawCenteredText(94, 1, PB_BRIGHT, "CLK:REQ  L/R:+1H");
+    drawCenteredText(28, 1, PB_BRIGHT, bleConnected ? "BLE: LINKED" : "BLE: ADV");
+    drawCenteredText(44, 1, PB_AMBER, hackStatus);
+    drawCenteredText(62, 1, PB_MID, rtcOk ? "RTC 0x51: OK" : "RTC 0x51: CHECK");
+    drawCenteredText(78, 1, PB_MID, dstOffsetOneHour ? "OFFSET: +1H (BST)" : "OFFSET: 0H (GMT)");
+    drawCenteredText(98, 1, PB_BRIGHT, "CLK:REQ  L/R:+1H");
   } else if (uiMode == MODE_SYS) {
     drawPipFrame("SYS INFO");
     char b1[24], b2[24], b3[24];
     snprintf(b1, sizeof(b1), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
-    snprintf(b2, sizeof(b2), "UP: %lu s", (unsigned long)(now / 1000));
+    snprintf(b2, sizeof(b2), "RTC: %s  UP:%lus", rtcOk ? "OK" : "NO", (unsigned long)(now / 1000));
     snprintf(b3, sizeof(b3), "BL: %u%%  %s", BRIGHT_PCTS[brightnessIdx], vibEnabled ? "VIB:ON" : "VIB:OFF");
     drawCenteredText(34, 1, PB_BRIGHT, b1);
     drawCenteredText(54, 1, PB_MID, b2);
@@ -701,6 +777,9 @@ void setup() {
 
   loadPrefs();
   applyBacklightSolid(false);
+
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  readRtcToSystemTime();
 
   pinMode(TFT_RST_PIN, OUTPUT);
   digitalWrite(TFT_RST_PIN, LOW);
