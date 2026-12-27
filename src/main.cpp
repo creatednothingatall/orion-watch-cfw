@@ -1,8 +1,10 @@
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
+#include <Wire.h>
 
-// Display & hardware pins (Orion Watch baseline)
+// Display & hardware pins (Orion Watch working baseline)
 static constexpr int TFT_BL_PIN     = 36;
 static constexpr int TFT_RST_PIN    = 17;
 static constexpr int TFT_DC_PIN     = 18;
@@ -14,6 +16,7 @@ static constexpr int SIDE_BTN_PIN   = 13;
 // Schematic controls & telemetry
 static constexpr int BAT_ADC_PIN    = 12;
 static constexpr int USB_DET_PIN    = 14;
+static constexpr int JOG_LEFT_PIN   = 34;
 static constexpr int JOG_PUSH_PIN   = 35;
 
 // Pip-Boy RGB565 palette
@@ -30,7 +33,6 @@ Arduino_DataBus *bus = new Arduino_ESP32SPI(
   GFX_NOT_DEFINED
 );
 
-// Explicit 32px offset fixes the clipped left edge + stuck right RGB strip
 Arduino_GFX *gfx = new Arduino_ST7735(
   bus,
   TFT_RST_PIN,
@@ -50,13 +52,25 @@ enum UiState {
 static UiState uiState = STATE_BOOT;
 static uint32_t bootStartMs = 0;
 static uint32_t lastDrawMs = 0;
-static int menuIndex = 0; // 0 = Power Off, 1 = Reboot, 2 = Back
+static int menuIndex = 0;
 static bool menuNeedsRedraw = true;
 static bool watchNeedsFullClear = true;
+static esp_reset_reason_t lastResetReason;
+
+// Seeded from firmware compile time until RTC/BLE sync is wired
+static int baseHH = 0, baseMM = 0, baseSS = 0;
 
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
 extern "C" float temperatureRead();
 #endif
+
+static void parseCompileTime() {
+  // __TIME__ format: "HH:MM:SS"
+  const char *t = __TIME__;
+  baseHH = (t[0] - '0') * 10 + (t[1] - '0');
+  baseMM = (t[3] - '0') * 10 + (t[4] - '0');
+  baseSS = (t[6] - '0') * 10 + (t[7] - '0');
+}
 
 static void setBacklight(bool on) {
   pinMode(TFT_BL_PIN, OUTPUT);
@@ -96,8 +110,19 @@ static int batteryPercent(float volts) {
   return pct;
 }
 
+static const char *resetReasonShort(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:  return "PWR";
+    case ESP_RST_SW:       return "SW";
+    case ESP_RST_PANIC:    return "PNC";
+    case ESP_RST_BROWNOUT: return "BRN";
+    case ESP_RST_DEEPSLEEP:return "SLP";
+    default:               return "OTH";
+  }
+}
+
 static void drawBootScreen(uint32_t elapsedMs, bool firstFrame) {
-  const int progress = min(100, (int)((elapsedMs * 100) / 2000));
+  const int progress = min(100, (int)((elapsedMs * 100) / 1800));
 
   if (firstFrame) {
     gfx->fillScreen(PIP_BG);
@@ -113,13 +138,13 @@ static void drawBootScreen(uint32_t elapsedMs, bool firstFrame) {
   gfx->setTextSize(1);
   gfx->setTextColor(PIP_DIM, PIP_BG);
   gfx->setCursor(14, 38);
-  gfx->print("PIP-OS REV 1.0");
+  gfx->printf("PIP-OS  RST:%s", resetReasonShort(lastResetReason));
 
   gfx->setTextColor(PIP_GREEN, PIP_BG);
   gfx->fillRect(12, 56, 104, 12, PIP_BG);
   gfx->setCursor(12, 58);
   gfx->print(progress < 35 ? "INIT SPI BUS..." :
-             progress < 70 ? "READ TELEMETRY." :
+             progress < 70 ? "CHECK POWER..." :
                              "HUD READY");
 
   gfx->drawRect(12, 80, 104, 14, PIP_GREEN);
@@ -151,17 +176,17 @@ static void drawWatchFace() {
   gfx->setTextSize(1);
   gfx->setTextColor(PIP_GREEN, PIP_BG);
   gfx->setCursor(6, 6);
-  gfx->print("DIONOS");
+  gfx->printf("DIONOS %s", resetReasonShort(lastResetReason));
 
   gfx->setTextColor(PIP_AMBER, PIP_BG);
   gfx->setCursor(88, 6);
   gfx->printf("%3d%%", bpct);
 
-  // Clock (uptime until RTC sync)
-  uint32_t sec = millis() / 1000;
-  uint32_t hh = (sec / 3600) % 100;
-  uint32_t mm = (sec / 60) % 60;
-  uint32_t ss = sec % 60;
+  // Clock seeded from compile time + uptime
+  uint32_t totalSec = (uint32_t)baseHH * 3600 + (uint32_t)baseMM * 60 + baseSS + (millis() / 1000);
+  uint32_t hh = (totalSec / 3600) % 24;
+  uint32_t mm = (totalSec / 60) % 60;
+  uint32_t ss = totalSec % 60;
 
   gfx->fillRect(6, 24, 116, 32, PIP_BG);
   gfx->setTextSize(3);
@@ -178,25 +203,19 @@ static void drawWatchFace() {
   gfx->fillRect(6, 60, 116, 14, PIP_BG);
   gfx->setTextColor(PIP_GREEN, PIP_BG);
   gfx->setCursor(8, 63);
-  gfx->print("2026-12-27  SUN");
+  gfx->print(__DATE__);
 
-  // Telemetry
-  uint32_t freeHeapKb = ESP.getFreeHeap() / 1024;
-  float chipTemp = 0.0f;
-#if defined(CONFIG_IDF_TARGET_ESP32S3)
-  chipTemp = temperatureRead();
-#endif
+  // Live pin diagnostics + battery
+  int j34 = digitalRead(JOG_LEFT_PIN);
+  int j35 = digitalRead(JOG_PUSH_PIN);
+  int b13 = digitalRead(SIDE_BTN_PIN);
 
   gfx->fillRect(5, 82, 118, 21, PIP_BG);
   gfx->setCursor(6, 84);
-  gfx->printf("%.2fV  HEAP %luK", vbatt, (unsigned long)freeHeapKb);
+  gfx->printf("%.2fV  H:%luK", vbatt, (unsigned long)(ESP.getFreeHeap() / 1024));
 
   gfx->setCursor(6, 95);
-  if (chipTemp > 0.0f && chipTemp < 120.0f) {
-    gfx->printf("%.1fC  %luMHz", chipTemp, (unsigned long)getCpuFrequencyMhz());
-  } else {
-    gfx->printf("CPU %luMHz", (unsigned long)getCpuFrequencyMhz());
-  }
+  gfx->printf("34:%d 35:%d 13:%d", j34, j35, b13);
 
   // Footer
   gfx->fillRect(5, 110, 118, 14, PIP_BG);
@@ -239,11 +258,18 @@ static void drawPowerMenu() {
 }
 
 void setup() {
+  // Lower CPU clock slightly to reduce peak battery current draw
+  setCpuFrequencyMhz(160);
+  lastResetReason = esp_reset_reason();
+  parseCompileTime();
+
   Serial.begin(115200);
   delay(350);
+  Serial.printf("DIONOS boot rst=%s\n", resetReasonShort(lastResetReason));
 
   pinMode(POWEROFF_PIN, INPUT);
   pinMode(SIDE_BTN_PIN, INPUT_PULLUP);
+  pinMode(JOG_LEFT_PIN, INPUT_PULLUP);
   pinMode(JOG_PUSH_PIN, INPUT_PULLUP);
   pinMode(USB_DET_PIN, INPUT);
   analogReadResolution(12);
@@ -294,7 +320,7 @@ void loop() {
       drawBootScreen(elapsed, false);
       lastDrawMs = now;
     }
-    if (elapsed >= 2100) {
+    if (elapsed >= 1900) {
       uiState = STATE_WATCHFACE;
       watchNeedsFullClear = true;
     }
@@ -310,7 +336,7 @@ void loop() {
       delay(180);
       return;
     }
-    if (now - lastDrawMs >= 500) {
+    if (now - lastDrawMs >= 400) {
       drawWatchFace();
       lastDrawMs = now;
     }
