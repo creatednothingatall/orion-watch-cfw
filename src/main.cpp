@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <esp_system.h>
 #include <sys/time.h>
@@ -16,12 +17,18 @@ static constexpr int TFT_MOSI     = 19;
 static constexpr int TFT_SCK      = 20;
 static constexpr int BAT_ADC_PIN  = 12;
 
-// Confirmed Orion Watch button & power pins (schematic v1.0)
+// Confirmed Orion Watch button, power & haptic pins (schematic v1.0)
 static constexpr int BTN_BACK_PIN   = 14; // SW4: Back / Power (active-HIGH)
 static constexpr int BTN_PWR_OFF    = 21; // POWEROFF latch
+static constexpr int VIBRO_PIN      = 37; // Vibration motor drive
 static constexpr int LEVER_RIGHT    = 38; // Jog wheel direction 1 (active-HIGH)
 static constexpr int LEVER_PUSH     = 39; // Jog wheel click (active-HIGH)
 static constexpr int LEVER_LEFT     = 40; // Jog wheel direction 2 (active-HIGH)
+
+// LEDC PWM config for active-low TFT backlight
+static constexpr int BL_PWM_CH      = 0;
+static constexpr int BL_PWM_FREQ    = 5000;
+static constexpr int BL_PWM_RES     = 8; // 0..255
 
 // Nordic UART Service UUIDs
 #define SERVICE_UUID           "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
@@ -30,7 +37,7 @@ static constexpr int LEVER_LEFT     = 40; // Jog wheel direction 2 (active-HIGH)
 
 // Pip-Boy 3000 RGB565 palette
 static constexpr uint16_t PB_BG      = 0x0000;
-static constexpr uint16_t PB_BRIGHT  = 0x07E0; // Phosphor green
+static constexpr uint16_t PB_BRIGHT  = 0x07E0;
 static constexpr uint16_t PB_MID     = 0x0540;
 static constexpr uint16_t PB_DIM     = 0x0200;
 static constexpr uint16_t PB_AMBER   = 0xFD20;
@@ -43,26 +50,32 @@ Arduino_GFX *gfx = new Arduino_ST7735(
   bus, TFT_RST_PIN, 1, true, 128, 128, 0, 32, 0, 32
 );
 
+Preferences prefs;
+
 enum UiMode {
   MODE_WATCH = 0,
   MODE_MENU,
-  MODE_RADIO,
+  MODE_TIME,
+  MODE_SYS,
   MODE_HACKS,
   MODE_HACK_RUN,
-  MODE_ALERT
+  MODE_ALERTS,
+  MODE_OPTIONS
 };
 
 static UiMode uiMode = MODE_WATCH;
 static int menuCursor = 0;
 static int hackCursor = 0;
-static int spoofIdx = 0;
+static int optCursor  = 0;
+static int spoofIdx   = 0;
 
 static const char *const MENU_ITEMS[] = {
   "STAT FACE",
   "TIME SYNC",
-  "RADIO INFO",
+  "SYS INFO",
   "HACKS LAB",
-  "ALERTS"
+  "ALERTS",
+  "OPTIONS"
 };
 static constexpr int MENU_COUNT = sizeof(MENU_ITEMS) / sizeof(MENU_ITEMS[0]);
 
@@ -82,6 +95,13 @@ static const char *const SPOOF_NAMES[] = {
 };
 static constexpr int SPOOF_COUNT = sizeof(SPOOF_NAMES) / sizeof(SPOOF_NAMES[0]);
 
+static const uint8_t BRIGHT_PCTS[] = {25, 50, 75, 100};
+static constexpr int BRIGHT_COUNT = sizeof(BRIGHT_PCTS) / sizeof(BRIGHT_PCTS[0]);
+
+static const uint32_t AUTO_OFF_MS[] = {0, 15000, 30000, 60000};
+static const char *const AUTO_OFF_LABELS[] = {"OFF", "15S", "30S", "60S"};
+static constexpr int AUTO_OFF_COUNT = sizeof(AUTO_OFF_MS) / sizeof(AUTO_OFF_MS[0]);
+
 struct ScanEntry {
   String label;
   int rssi;
@@ -89,17 +109,32 @@ struct ScanEntry {
 static std::vector<ScanEntry> scanResults;
 static String hackStatus = "READY";
 
+struct AlertEntry {
+  String title;
+  String body;
+};
+static AlertEntry alerts[3] = {
+  {"NO ALERTS", "Waiting for BLE"},
+  {"", ""},
+  {"", ""}
+};
+static int alertCount = 0;
+
 static NimBLEServer *pServer = nullptr;
 static NimBLECharacteristic *pTxCharacteristic = nullptr;
 static volatile bool bleConnected = false;
 static bool bleInitialized = false;
 static bool timeSynced = false;
-static bool backlightOn = true;
+static bool dstOffsetOneHour = false;
+
+// Persistent settings
+static bool vibEnabled = true;
+static int brightnessIdx = 3; // 100%
+static int autoOffIdx = 2;    // 30S
+static bool screenSleeping = false;
+static uint32_t lastActivityMs = 0;
 
 static String rxBuffer = "";
-static String lastAlertTitle = "NO ALERTS";
-static String lastAlertBody  = "Waiting for packet";
-
 static bool uiDirty = true;
 static uint32_t lastTickMs = 0;
 static uint32_t lastRadarMs = 0;
@@ -107,6 +142,9 @@ static float radarAngle = 0.0f;
 static int cachedMin = -1;
 static int cachedSec = -1;
 static float cachedVolts = -1.0f;
+
+// Non-blocking haptic pulse
+static uint32_t vibroOffMs = 0;
 
 struct BtnState {
   int pin;
@@ -120,6 +158,77 @@ static BtnState btnLeft  = {LEVER_LEFT,  false, false, 0, 0};
 static BtnState btnRight = {LEVER_RIGHT, false, false, 0, 0};
 static BtnState btnPush  = {LEVER_PUSH,  false, false, 0, 0};
 static BtnState btnBack  = {BTN_BACK_PIN, false, false, 0, 0};
+
+static void savePrefs() {
+  prefs.begin("dionos", false);
+  prefs.putBool("vib", vibEnabled);
+  prefs.putInt("bri", brightnessIdx);
+  prefs.putInt("aoff", autoOffIdx);
+  prefs.putInt("spoof", spoofIdx);
+  prefs.putBool("dst", dstOffsetOneHour);
+  prefs.end();
+}
+
+static void loadPrefs() {
+  prefs.begin("dionos", true);
+  vibEnabled       = prefs.getBool("vib", true);
+  brightnessIdx    = prefs.getInt("bri", 3);
+  autoOffIdx       = prefs.getInt("aoff", 2);
+  spoofIdx         = prefs.getInt("spoof", 0);
+  dstOffsetOneHour = prefs.getBool("dst", false);
+  prefs.end();
+
+  if (brightnessIdx < 0 || brightnessIdx >= BRIGHT_COUNT) brightnessIdx = 3;
+  if (autoOffIdx < 0 || autoOffIdx >= AUTO_OFF_COUNT) autoOffIdx = 2;
+  if (spoofIdx < 0 || spoofIdx >= SPOOF_COUNT) spoofIdx = 0;
+}
+
+static void pulseVibro(uint16_t ms = 35) {
+  if (!vibEnabled || ms == 0) return;
+  digitalWrite(VIBRO_PIN, HIGH);
+  vibroOffMs = millis() + ms;
+}
+
+static void applyBacklightPwm(bool on) {
+  uint8_t duty = 0;
+  if (on) {
+    uint8_t pct = BRIGHT_PCTS[brightnessIdx];
+    uint8_t mapped = (uint8_t)((pct * 255) / 100);
+    duty = 255 - mapped; // Active-low backlight
+  } else {
+    duty = 255; // OFF
+  }
+  ledcWrite(BL_PWM_CH, duty);
+  screenSleeping = !on;
+}
+
+static void wakeAndTouch(uint32_t now) {
+  lastActivityMs = now;
+  if (screenSleeping) {
+    applyBacklightPwm(true);
+    uiDirty = true;
+  }
+}
+
+static void shutdownHardware() {
+  pulseVibro(120);
+  delay(140);
+  digitalWrite(VIBRO_PIN, LOW);
+  applyBacklightPwm(false);
+  digitalWrite(BTN_PWR_OFF, HIGH);
+  delay(500);
+}
+
+static float readBatteryVolts() {
+  return (analogReadMilliVolts(BAT_ADC_PIN) / 1000.0f) * 2.0f;
+}
+
+static int batteryPercent(float v) {
+  int pct = (int)((v - 3.30f) / (4.20f - 3.30f) * 100.0f);
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  return pct;
+}
 
 static void drawCenteredText(int y, uint8_t size, uint16_t color, const String &txt) {
   gfx->setTextSize(size);
@@ -146,24 +255,6 @@ static void drawPipFrame(const char *title) {
   }
 }
 
-static void setBacklight(bool on) {
-  backlightOn = on;
-  pinMode(TFT_BL_PIN, OUTPUT);
-  digitalWrite(TFT_BL_PIN, on ? LOW : HIGH);
-  uiDirty = true;
-}
-
-static float readBatteryVolts() {
-  return (analogReadMilliVolts(BAT_ADC_PIN) / 1000.0f) * 2.0f;
-}
-
-static int batteryPercent(float v) {
-  int pct = (int)((v - 3.30f) / (4.20f - 3.30f) * 100.0f);
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
-  return pct;
-}
-
 static void drawBatteryBar(int y, float v) {
   int pct = batteryPercent(v);
   int segs = (pct + 19) / 20;
@@ -185,6 +276,7 @@ static void drawBatteryBar(int y, float v) {
 
 static void applyEpochTime(time_t epochSec) {
   if (epochSec < 1700000000) return;
+  if (dstOffsetOneHour) epochSec += 3600;
   timeval tv{.tv_sec = epochSec, .tv_usec = 0};
   settimeofday(&tv, nullptr);
   timeSynced = true;
@@ -198,17 +290,24 @@ static void sendBleTx(const char *msg) {
   pTxCharacteristic->notify();
 }
 
+static void pushAlert(const String &title, const String &body) {
+  alerts[2] = alerts[1];
+  alerts[1] = alerts[0];
+  alerts[0] = {title.length() ? title : "ALERT", body};
+  if (alertCount < 3) alertCount++;
+  pulseVibro(90);
+}
+
 static void runWifiScan() {
   scanResults.clear();
   hackStatus = "SCANNING 2.4G...";
   uiDirty = true;
-
   if (bleInitialized) NimBLEDevice::getAdvertising()->stop();
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   int n = WiFi.scanNetworks(false, true);
-  for (int i = 0; i < n && i < 5; i++) {
+  for (int i = 0; i < n && i < 12; i++) {
     String ssid = WiFi.SSID(i);
     if (ssid.length() == 0) ssid = "<HIDDEN>";
     scanResults.push_back({ssid.substring(0, 12), WiFi.RSSI(i)});
@@ -218,6 +317,7 @@ static void runWifiScan() {
 
   if (bleInitialized) NimBLEDevice::getAdvertising()->start();
   hackStatus = String("FOUND: ") + n + " APS";
+  pulseVibro(45);
   uiDirty = true;
 }
 
@@ -225,14 +325,14 @@ static void runBleScan() {
   scanResults.clear();
   hackStatus = "BLE SWEEP...";
   uiDirty = true;
-
   if (!bleInitialized) return;
+
   NimBLEScan *scan = NimBLEDevice::getScan();
   scan->setActiveScan(true);
   NimBLEScanResults results = scan->getResults(2500, false);
 
   int count = results.getCount();
-  for (int i = 0; i < count && i < 5; i++) {
+  for (int i = 0; i < count && i < 12; i++) {
     const NimBLEAdvertisedDevice *dev = results.getDevice(i);
     String name = dev->getName().c_str();
     if (name.length() == 0) name = dev->getAddress().toString().c_str();
@@ -240,6 +340,7 @@ static void runBleScan() {
   }
   scan->clearResults();
   hackStatus = String("BLE: ") + count + " DEVS";
+  pulseVibro(45);
   uiDirty = true;
 }
 
@@ -254,7 +355,9 @@ static void applySpoofIdentity() {
     NimBLEDevice::getAdvertising()->setAdvertisementData(adv);
     NimBLEDevice::getAdvertising()->start();
   }
+  savePrefs();
   hackStatus = String("ID: ") + alias;
+  pulseVibro(30);
   uiDirty = true;
 }
 
@@ -263,36 +366,30 @@ static void drawRadarCanvas() {
   const int cy = 66;
   const int maxR = 36;
 
-  // Clear radar plot area only
   gfx->fillRect(14, 24, 100, 82, PB_BG);
-
-  // Range rings & crosshairs
   gfx->drawCircle(cx, cy, 12, PB_DIM);
   gfx->drawCircle(cx, cy, 24, PB_DIM);
   gfx->drawCircle(cx, cy, maxR, PB_MID);
   gfx->drawFastHLine(cx - maxR, cy, maxR * 2, PB_DIM);
   gfx->drawFastVLine(cx, cy - maxR, maxR * 2, PB_DIM);
 
-  // Plot blips from latest BLE/Wi-Fi scan results
   for (size_t i = 0; i < scanResults.size(); i++) {
-    float norm = (float)(scanResults[i].rssi + 100) / 65.0f; // -100..-35 dBm
+    float norm = (float)(scanResults[i].rssi + 100) / 65.0f;
     if (norm < 0.15f) norm = 0.15f;
     if (norm > 1.0f) norm = 1.0f;
     float r = (1.0f - norm) * (maxR - 4);
-    float ang = (float)i * 1.25f + 0.4f;
+    float ang = (float)i * 0.5236f + 0.25f;
     int bx = cx + (int)(cosf(ang) * r);
     int by = cy + (int)(sinf(ang) * r);
     uint16_t blipCol = (scanResults[i].rssi > -60) ? PB_AMBER : PB_BRIGHT;
     gfx->fillCircle(bx, by, 2, blipCol);
   }
 
-  // Sweeping beam
   int sx = cx + (int)(cosf(radarAngle) * maxR);
   int sy = cy + (int)(sinf(radarAngle) * maxR);
   gfx->drawLine(cx, cy, sx, sy, PB_BRIGHT);
   gfx->fillCircle(cx, cy, 2, PB_AMBER);
 
-  // Bottom waveform strip
   for (int x = 16; x < 112; x += 2) {
     int wy = 113 + (int)(sinf((float)x * 0.25f + radarAngle * 3.0f) * 3.0f);
     gfx->drawPixel(x, wy, PB_MID);
@@ -317,23 +414,22 @@ static void handleBlePacket(const String &raw) {
   line.trim();
   if (line.length() == 0) return;
 
+  wakeAndTouch(millis());
+
   if (line.equalsIgnoreCase("hello")) {
     sendBleTx("hello;");
     return;
   }
 
-  // BLE time sync fallback: setTime(<epoch>)
   int tIdx = line.indexOf("setTime(");
   if (tIdx >= 0) {
     int eIdx = line.indexOf(")", tIdx);
     if (eIdx > tIdx) {
-      double epoch = line.substring(tIdx + 8, eIdx).toDouble();
-      applyEpochTime((time_t)epoch);
+      applyEpochTime((time_t)line.substring(tIdx + 8, eIdx).toDouble());
       return;
     }
   }
 
-  // Raw 10-13 digit Unix timestamp fallback
   bool allDigits = line.length() >= 10 && line.length() <= 13;
   for (size_t i = 0; allDigits && i < line.length(); i++) {
     if (!isDigit(line[i])) allDigits = false;
@@ -349,9 +445,8 @@ static void handleBlePacket(const String &raw) {
     String title = extractJsonField(line, "title");
     String body  = extractJsonField(line, "body");
     if (title.length() > 0 || body.length() > 0) {
-      lastAlertTitle = title.length() ? title : "ALERT";
-      lastAlertBody  = body;
-      uiMode = MODE_ALERT;
+      pushAlert(title, body);
+      uiMode = MODE_ALERTS;
       uiDirty = true;
     }
   }
@@ -400,11 +495,11 @@ static void setupBle() {
 }
 
 static void playBootAnimation() {
-  setBacklight(false);
+  applyBacklightPwm(false);
   gfx->fillScreen(PB_BG);
   gfx->drawRoundRect(2, 2, 124, 124, 6, PB_BRIGHT);
-  drawCenteredText(22, 2, PB_BRIGHT, "DIONOS");
-  drawCenteredText(44, 1, PB_AMBER, "ROBCO-ORION 3000");
+  drawCenteredText(20, 2, PB_BRIGHT, "DIONOS");
+  drawCenteredText(42, 1, PB_AMBER, "ROBCO-ORION v2.0");
 
   for (int i = 0; i <= 100; i += 10) {
     int barW = (104 * i) / 100;
@@ -414,13 +509,16 @@ static void playBootAnimation() {
     snprintf(buf, sizeof(buf), "BOOT %d%%", i);
     gfx->fillRect(10, 94, 108, 12, PB_BG);
     drawCenteredText(94, 1, PB_MID, buf);
-    delay(65);
+    delay(55);
   }
-  setBacklight(true);
-  delay(350);
+  applyBacklightPwm(true);
+  pulseVibro(50);
+  delay(300);
 }
 
 static void renderUi(uint32_t now) {
+  if (screenSleeping) return;
+
   time_t nowSec = time(nullptr);
   struct tm *t = localtime(&nowSec);
   float vbat = readBatteryVolts();
@@ -445,19 +543,19 @@ static void renderUi(uint32_t now) {
 
     char timeBuf[8];
     snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", t->tm_hour, t->tm_min);
-    drawCenteredText(30, 3, PB_BRIGHT, timeBuf);
+    drawCenteredText(29, 3, PB_BRIGHT, timeBuf);
 
     static const char *const DAYS[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
     char dateBuf[24];
     snprintf(dateBuf, sizeof(dateBuf), "%s %02d/%02d/%04d",
              DAYS[t->tm_wday % 7], t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
-    drawCenteredText(62, 1, PB_MID, dateBuf);
+    drawCenteredText(61, 1, PB_MID, dateBuf);
 
-    drawBatteryBar(78, vbat);
+    drawBatteryBar(77, vbat);
 
     char batBuf[24];
     snprintf(batBuf, sizeof(batBuf), "%.2fV %d%% %s", vbat, batteryPercent(vbat), timeSynced ? "BLE" : "LOC");
-    drawCenteredText(94, 1, PB_AMBER, batBuf);
+    drawCenteredText(93, 1, PB_AMBER, batBuf);
 
     drawCenteredText(111, 1, PB_MID, bleConnected ? "BLE:LINKED  CLK:MENU" : "BLE:SCAN    CLK:MENU");
 
@@ -473,20 +571,30 @@ static void renderUi(uint32_t now) {
   if (uiMode == MODE_MENU) {
     drawPipFrame("PIP MENU");
     for (int i = 0; i < MENU_COUNT; i++) {
-      int y = 28 + i * 17;
+      int y = 25 + i * 15;
       if (i == menuCursor) {
-        gfx->fillRect(10, y - 2, 108, 13, PB_DIM);
+        gfx->fillRect(10, y - 2, 108, 12, PB_DIM);
         drawCenteredText(y, 1, PB_AMBER, String("> ") + MENU_ITEMS[i] + " <");
       } else {
         drawCenteredText(y, 1, PB_BRIGHT, MENU_ITEMS[i]);
       }
     }
-  } else if (uiMode == MODE_RADIO) {
-    drawPipFrame("BLE TIME/RF");
-    drawCenteredText(32, 1, PB_BRIGHT, bleConnected ? "BLE: LINKED" : "BLE: ADV");
-    drawCenteredText(50, 1, PB_AMBER, hackStatus);
-    drawCenteredText(70, 1, PB_MID, timeSynced ? "CLOCK: SYNCED" : "SEND setTime(epoch)");
-    drawCenteredText(96, 1, PB_BRIGHT, "CLICK: REQ SYNC");
+  } else if (uiMode == MODE_TIME) {
+    drawPipFrame("TIME SYNC");
+    drawCenteredText(30, 1, PB_BRIGHT, bleConnected ? "BLE: LINKED" : "BLE: ADV");
+    drawCenteredText(48, 1, PB_AMBER, hackStatus);
+    drawCenteredText(68, 1, PB_MID, dstOffsetOneHour ? "OFFSET: +1H (BST)" : "OFFSET: 0H (GMT)");
+    drawCenteredText(94, 1, PB_BRIGHT, "CLK:REQ  L/R:+1H");
+  } else if (uiMode == MODE_SYS) {
+    drawPipFrame("SYS INFO");
+    char b1[24], b2[24], b3[24];
+    snprintf(b1, sizeof(b1), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
+    snprintf(b2, sizeof(b2), "UP: %lu s", (unsigned long)(now / 1000));
+    snprintf(b3, sizeof(b3), "BL: %u%%  %s", BRIGHT_PCTS[brightnessIdx], vibEnabled ? "VIB:ON" : "VIB:OFF");
+    drawCenteredText(34, 1, PB_BRIGHT, b1);
+    drawCenteredText(54, 1, PB_MID, b2);
+    drawCenteredText(74, 1, PB_AMBER, b3);
+    drawCenteredText(104, 1, PB_MID, "BACK: STAT");
   } else if (uiMode == MODE_HACKS) {
     drawPipFrame("HACKS LAB");
     for (int i = 0; i < HACK_COUNT; i++) {
@@ -500,21 +608,43 @@ static void renderUi(uint32_t now) {
     }
   } else if (uiMode == MODE_HACK_RUN) {
     drawPipFrame(HACK_ITEMS[hackCursor]);
-    drawCenteredText(26, 1, PB_AMBER, hackStatus);
+    drawCenteredText(25, 1, PB_AMBER, hackStatus);
     if (scanResults.empty()) {
       drawCenteredText(58, 1, PB_MID, "CLICK TO EXECUTE");
     } else {
-      for (size_t i = 0; i < scanResults.size(); i++) {
+      size_t shown = scanResults.size() > 5 ? 5 : scanResults.size();
+      for (size_t i = 0; i < shown; i++) {
         String line = scanResults[i].label + " " + String(scanResults[i].rssi);
-        drawCenteredText(42 + (int)i * 14, 1, PB_BRIGHT, line);
+        drawCenteredText(42 + (int)i * 13, 1, PB_BRIGHT, line);
       }
     }
     drawCenteredText(112, 1, PB_MID, "BACK: RETURN");
-  } else if (uiMode == MODE_ALERT) {
+  } else if (uiMode == MODE_ALERTS) {
     drawPipFrame("ALERT LOG");
-    drawCenteredText(36, 1, PB_AMBER, lastAlertTitle.substring(0, 18));
-    drawCenteredText(58, 1, PB_BRIGHT, lastAlertBody.substring(0, 18));
-    drawCenteredText(112, 1, PB_MID, "BACK: STAT");
+    for (int i = 0; i < 3; i++) {
+      int y = 28 + i * 26;
+      drawCenteredText(y, 1, (i == 0) ? PB_AMBER : PB_MID, alerts[i].title.substring(0, 18));
+      drawCenteredText(y + 11, 1, PB_BRIGHT, alerts[i].body.substring(0, 18));
+    }
+  } else if (uiMode == MODE_OPTIONS) {
+    drawPipFrame("OPTIONS");
+    String lines[5] = {
+      String("VIB: ") + (vibEnabled ? "ON" : "OFF"),
+      String("DIM: ") + BRIGHT_PCTS[brightnessIdx] + "%",
+      String("AUTO: ") + AUTO_OFF_LABELS[autoOffIdx],
+      "REBOOT WATCH",
+      "SHUTDOWN"
+    };
+    for (int i = 0; i < 5; i++) {
+      int y = 27 + i * 16;
+      uint16_t col = (i == 4) ? PB_WARN : ((i == optCursor) ? PB_AMBER : PB_BRIGHT);
+      if (i == optCursor) {
+        gfx->fillRect(10, y - 2, 108, 13, PB_DIM);
+        drawCenteredText(y, 1, col, String("> ") + lines[i] + " <");
+      } else {
+        drawCenteredText(y, 1, col, lines[i]);
+      }
+    }
   }
 
   uiDirty = false;
@@ -540,6 +670,9 @@ void setup() {
   pinMode(BTN_PWR_OFF, OUTPUT);
   digitalWrite(BTN_PWR_OFF, LOW);
 
+  pinMode(VIBRO_PIN, OUTPUT);
+  digitalWrite(VIBRO_PIN, LOW);
+
   pinMode(LEVER_LEFT,  INPUT_PULLDOWN);
   pinMode(LEVER_RIGHT, INPUT_PULLDOWN);
   pinMode(LEVER_PUSH,  INPUT_PULLDOWN);
@@ -548,6 +681,12 @@ void setup() {
   Serial.begin(115200);
   analogReadResolution(12);
   analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+
+  loadPrefs();
+
+  ledcSetup(BL_PWM_CH, BL_PWM_FREQ, BL_PWM_RES);
+  ledcAttachPin(TFT_BL_PIN, BL_PWM_CH);
+  applyBacklightPwm(false);
 
   pinMode(TFT_RST_PIN, OUTPUT);
   digitalWrite(TFT_RST_PIN, LOW);
@@ -562,6 +701,8 @@ void setup() {
 
   playBootAnimation();
   setupBle();
+
+  lastActivityMs = millis();
   uiDirty = true;
   renderUi(millis());
 }
@@ -569,44 +710,53 @@ void setup() {
 void loop() {
   uint32_t now = millis();
 
+  if (vibroOffMs != 0 && (int32_t)(now - vibroOffMs) >= 0) {
+    digitalWrite(VIBRO_PIN, LOW);
+    vibroOffMs = 0;
+  }
+
+  uint32_t timeout = AUTO_OFF_MS[autoOffIdx];
+  if (!screenSleeping && timeout > 0 && (now - lastActivityMs >= timeout)) {
+    applyBacklightPwm(false);
+  }
+
   if (pollBtnEdge(btnLeft, now)) {
-    if (uiMode == MODE_MENU) {
-      menuCursor = (menuCursor + MENU_COUNT - 1) % MENU_COUNT;
-    } else if (uiMode == MODE_HACKS) {
-      hackCursor = (hackCursor + HACK_COUNT - 1) % HACK_COUNT;
-    } else if (uiMode == MODE_HACK_RUN && hackCursor == 2) {
-      spoofIdx = (spoofIdx + SPOOF_COUNT - 1) % SPOOF_COUNT;
-      applySpoofIdentity();
-    } else {
-      uiMode = MODE_MENU;
-    }
+    wakeAndTouch(now);
+    pulseVibro(20);
+    if (uiMode == MODE_MENU) menuCursor = (menuCursor + MENU_COUNT - 1) % MENU_COUNT;
+    else if (uiMode == MODE_HACKS) hackCursor = (hackCursor + HACK_COUNT - 1) % HACK_COUNT;
+    else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 4) % 5;
+    else if (uiMode == MODE_TIME) { dstOffsetOneHour = !dstOffsetOneHour; savePrefs(); }
+    else if (uiMode == MODE_HACK_RUN && hackCursor == 2) { spoofIdx = (spoofIdx + SPOOF_COUNT - 1) % SPOOF_COUNT; applySpoofIdentity(); }
+    else uiMode = MODE_MENU;
     uiDirty = true;
   }
 
   if (pollBtnEdge(btnRight, now)) {
-    if (uiMode == MODE_MENU) {
-      menuCursor = (menuCursor + 1) % MENU_COUNT;
-    } else if (uiMode == MODE_HACKS) {
-      hackCursor = (hackCursor + 1) % HACK_COUNT;
-    } else if (uiMode == MODE_HACK_RUN && hackCursor == 2) {
-      spoofIdx = (spoofIdx + 1) % SPOOF_COUNT;
-      applySpoofIdentity();
-    } else {
-      uiMode = MODE_HACKS;
-    }
+    wakeAndTouch(now);
+    pulseVibro(20);
+    if (uiMode == MODE_MENU) menuCursor = (menuCursor + 1) % MENU_COUNT;
+    else if (uiMode == MODE_HACKS) hackCursor = (hackCursor + 1) % HACK_COUNT;
+    else if (uiMode == MODE_OPTIONS) optCursor = (optCursor + 1) % 5;
+    else if (uiMode == MODE_TIME) { dstOffsetOneHour = !dstOffsetOneHour; savePrefs(); }
+    else if (uiMode == MODE_HACK_RUN && hackCursor == 2) { spoofIdx = (spoofIdx + 1) % SPOOF_COUNT; applySpoofIdentity(); }
+    else uiMode = MODE_HACKS;
     uiDirty = true;
   }
 
   if (pollBtnEdge(btnPush, now)) {
+    wakeAndTouch(now);
+    pulseVibro(30);
     if (uiMode == MODE_WATCH) {
       uiMode = MODE_MENU;
     } else if (uiMode == MODE_MENU) {
       if (menuCursor == 0) uiMode = MODE_WATCH;
-      else if (menuCursor == 1) uiMode = MODE_RADIO;
-      else if (menuCursor == 2) { hackStatus = bleConnected ? "BLE LINKED" : "BLE ADV"; uiMode = MODE_RADIO; }
+      else if (menuCursor == 1) uiMode = MODE_TIME;
+      else if (menuCursor == 2) uiMode = MODE_SYS;
       else if (menuCursor == 3) uiMode = MODE_HACKS;
-      else if (menuCursor == 4) uiMode = MODE_ALERT;
-    } else if (uiMode == MODE_RADIO) {
+      else if (menuCursor == 4) uiMode = MODE_ALERTS;
+      else if (menuCursor == 5) uiMode = MODE_OPTIONS;
+    } else if (uiMode == MODE_TIME) {
       sendBleTx("time_req;");
       hackStatus = "SENT time_req";
     } else if (uiMode == MODE_HACKS) {
@@ -614,27 +764,32 @@ void loop() {
       if (hackCursor == 0) { scanResults.clear(); runWifiScan(); }
       else if (hackCursor == 1) { scanResults.clear(); runBleScan(); }
       else if (hackCursor == 2) applySpoofIdentity();
-      else if (hackCursor == 3) { if (scanResults.empty()) runBleScan(); }
+      else if (hackCursor == 3 && scanResults.empty()) runBleScan();
     } else if (uiMode == MODE_HACK_RUN) {
       if (hackCursor == 0) { scanResults.clear(); runWifiScan(); }
-      else if (hackCursor == 1) { scanResults.clear(); runBleScan(); }
+      else if (hackCursor == 1 || hackCursor == 3) { scanResults.clear(); runBleScan(); }
       else if (hackCursor == 2) applySpoofIdentity();
-      else if (hackCursor == 3) { scanResults.clear(); runBleScan(); }
+    } else if (uiMode == MODE_OPTIONS) {
+      if (optCursor == 0) { vibEnabled = !vibEnabled; savePrefs(); pulseVibro(45); }
+      else if (optCursor == 1) { brightnessIdx = (brightnessIdx + 1) % BRIGHT_COUNT; savePrefs(); applyBacklightPwm(true); }
+      else if (optCursor == 2) { autoOffIdx = (autoOffIdx + 1) % AUTO_OFF_COUNT; savePrefs(); }
+      else if (optCursor == 3) { pulseVibro(60); delay(80); ESP.restart(); }
+      else if (optCursor == 4) { shutdownHardware(); }
     }
     uiDirty = true;
   }
 
   if (pollBtnEdge(btnBack, now)) {
+    wakeAndTouch(now);
+    pulseVibro(20);
     if (uiMode == MODE_HACK_RUN) uiMode = MODE_HACKS;
     else if (uiMode != MODE_WATCH) uiMode = MODE_WATCH;
-    else setBacklight(!backlightOn);
+    else uiMode = MODE_MENU;
     uiDirty = true;
   }
 
   if (btnBack.stable && (now - btnBack.pressedAtMs >= 1500)) {
-    setBacklight(false);
-    digitalWrite(BTN_PWR_OFF, HIGH);
-    delay(500);
+    shutdownHardware();
   }
 
   if (now - lastTickMs >= 90) {
