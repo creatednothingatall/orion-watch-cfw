@@ -37,21 +37,6 @@ static volatile bool bleConnected = false;
 static bool oldBleConnected = false;
 static bool timeSynced = false;
 
-static bool probeActive = false;
-static uint8_t probeIdx = 0;
-static uint32_t lastProbeMs = 0;
-static const char *const PROBE_REPLIES[] = {
-  "hello;",
-  "hello\n",
-  "ok;",
-  "ver:1.0.0;",
-  "ver:2.0.0;",
-  "fw:1.0.0;",
-  "1;",
-  "ready;"
-};
-static constexpr size_t PROBE_COUNT = sizeof(PROBE_REPLIES) / sizeof(PROBE_REPLIES[0]);
-
 static String rxBuffer = "";
 static String lastRxText = "NONE";
 static String lastRxHex  = "";
@@ -141,15 +126,8 @@ static void handleBlePacket(const String &raw) {
   Serial.printf("BLE CMD: %s\n", line.c_str());
 
   if (line.equalsIgnoreCase("hello")) {
-    probeActive = true;
-    probeIdx = 0;
-    lastProbeMs = millis() - 1500;
+    sendBleTx("hello;");
     return;
-  }
-
-  // Stop probing as soon as the app sends something other than hello;
-  if (rxCount > 1) {
-    probeActive = false;
   }
 
   int tIdx = line.indexOf("setTime(");
@@ -204,7 +182,6 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     lastRxText = "NONE";
     lastRxHex = "";
     lastTxSent = "NONE";
-    probeActive = false;
     Serial.println("BLE CONNECTED");
   }
   void onDisconnect(NimBLEServer *server, NimBLEConnInfo &connInfo, int reason) override {
@@ -212,7 +189,6 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     (void)connInfo;
     (void)reason;
     bleConnected = false;
-    probeActive = false;
     Serial.println("BLE DISCONNECTED");
   }
 };
@@ -269,7 +245,7 @@ static void setupBle() {
   );
   pRxCharacteristic->setCallbacks(new RxCallbacks());
 
-  pServer->start();
+  pService->start();
 
   NimBLEAdvertisementData advData;
   advData.setName("CircuitMess Orion Watch");
@@ -374,12 +350,6 @@ void setup() {
 
 void loop() {
   uint32_t now = millis();
-
-  if (bleConnected && probeActive && probeIdx < PROBE_COUNT && (now - lastProbeMs >= 1500)) {
-    sendBleTx(PROBE_REPLIES[probeIdx]);
-    probeIdx++;
-    lastProbeMs = now;
-  }
 
   if (!bleConnected && oldBleConnected) {
     delay(300);
