@@ -1,0 +1,941 @@
+// DIONOS - Orion Watch CFW (cleaned build)
+// Features kept: watch face, clocks/timer/stopwatch/alarm, Wi-Fi NTP sync,
+// Wi-Fi picker + password entry, sys info, RF tools, BLE UART alerts, options.
+// Added: CHAN GRAPH, GW PORTS, sorted scans, LED signal meter, GPIO41 vibro fix.
+#include <Arduino.h>
+#include <Arduino_GFX_Library.h>
+#include <NimBLEDevice.h>
+#include <Preferences.h>
+#include <WiFi.h>
+#include <Wire.h>
+#include <esp_sntp.h>
+#include <sys/time.h>
+#include <time.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <vector>
+
+// ---- Pins (Orion Watch schematic v1.0) ----
+static constexpr int TFT_BL = 36, TFT_RST = 17, TFT_DC = 18;
+static constexpr int TFT_MOSI = 19, TFT_SCK = 20;
+static constexpr int BAT_ADC = 12, USB_DETECT = 13, BTN_BACK = 14;
+static constexpr int I2C_SDA = 8, I2C_SCL = 9;
+static constexpr int POWEROFF = 21;          // unused for safety
+static constexpr int CHRG_IN = 37;           // input only, do not drive
+static constexpr int VIBRO = 41;             // was 37 in error
+static constexpr int LEVER_R = 38, LEVER_PUSH = 39, LEVER_L = 40;
+static constexpr int LED_PINS[4] = {6, 34, 26, 45};   // active-HIGH
+static constexpr int RGB_PINS[3] = {1, 4, 33};        // common anode, active-LOW
+static constexpr uint8_t RTC_ADDR = 0x51;
+static constexpr float BAT_DIVIDER = 2.0f;
+
+#define SVC_UUID "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define RX_UUID  "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+#define TX_UUID  "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+static const char *DEVICE_NAME = "CircuitMess Orion Watch";
+static const char *UK_TZ = "GMT0BST,M3.5.0/1,M10.5.0";
+
+// Pip-Boy palette (RGB565)
+static constexpr uint16_t BG = 0x0000, BRIGHT = 0x07E0, MID = 0x0540;
+static constexpr uint16_t DIM = 0x0200, AMBER = 0xFD20, WARN = 0xF800;
+
+static Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, GFX_NOT_DEFINED, TFT_SCK, TFT_MOSI, GFX_NOT_DEFINED);
+static Arduino_GFX *gfx = new Arduino_ST7735(bus, TFT_RST, 1, true, 128, 128, 0, 32, 0, 32);
+static Preferences prefs;
+
+enum Mode { M_WATCH, M_MENU, M_TIME, M_WIFI_PICK, M_WIFI_PASS, M_SYS,
+            M_RF_MENU, M_RF_RUN, M_ALERTS, M_OPTIONS, M_CLOCKS,
+            M_TIMER, M_STOPWATCH, M_ALARM };
+static Mode mode = M_WATCH, cachedMode = (Mode)-1;
+static bool uiDirty = true, screenSleeping = false;
+static uint32_t lastActivity = 0, lastTick = 0, vibroOffAt = 0;
+
+static const char *MENU[] = {"STAT FACE","CLOCKS","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","OPTIONS"};
+static const char *CLOCKS[] = {"TIMER","STOPWATCH","ALARM"};
+static const char *RF[] = {"WIFI SCAN","BLE SCAN","RSSI RADAR","CHAN GRAPH","GW PORTS","RF SUMMARY"};
+template <size_t N> static constexpr int countOf(const char *const (&)[N]) { return (int)N; }
+static int menuCur = 0, clockCur = 0, rfCur = 0, optCur = 0, wifiCur = 0, rfListCur = 0;
+static int cachedCursor = -1, cachedStateKey = -1;
+
+static const uint32_t AUTO_OFF[] = {0, 15000, 30000, 60000};
+static const char *AUTO_OFF_L[] = {"OFF","15S","30S","60S"};
+static bool vibOn = true, autoNtp = true;
+static int brightIdx = 3, autoOffIdx = 2;
+
+static String savedSsid, savedPass, selectedSsid, enteredPass, rfStatus = "READY";
+static const char PASS_CHARS[] =
+  "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()-_=+.,?/:; ";
+static constexpr int PASS_N = (int)sizeof(PASS_CHARS) - 1;
+static constexpr int PASS_DEL = PASS_N, PASS_OK = PASS_N + 1, PASS_TOTAL = PASS_N + 2;
+static int passCur = 0;
+
+static int timerSetMin = 5;
+static bool timerRun = false, swRun = false, alarmOn = false;
+static uint32_t timerRemain = 300000, timerLast = 0, swElapsed = 0, swLap = 0, swLast = 0;
+static int alarmH = 7, alarmM = 0, alarmFiredDay = -1;
+static bool ringing = false, ringingDrawn = false;
+static String ringingLabel;
+static uint32_t ringEndAt = 0, nextRingAt = 0;
+
+struct Scan { String label, full; int rssi = 0, channel = 0; };
+static std::vector<Scan> scans;
+static int lastWifi = 0, lastBle = 0, chanCount[14] = {0};
+static String gatewayStr;
+static float radarAngle = 0;
+static uint32_t lastRadar = 0;
+
+struct Alert { String title, body; };
+static Alert alerts[3] = {{"NO ALERTS","Waiting for BLE"},{}, {}};
+static NimBLECharacteristic *txChar = nullptr;
+static volatile bool bleConn = false;
+static bool bleInit = false, timeSynced = false, rtcOk = false;
+static String rxBuf;
+static int cachedSec = -1;
+static float cachedVolts = -1;
+
+// ---------- small helpers ----------
+static int wrap(int v, int n) { return (v % n + n) % n; }
+static uint8_t bin2bcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
+static int bcd2bin(uint8_t v) { return ((v >> 4) * 10) + (v & 0x0F); }
+static void applyTz() { setenv("TZ", UK_TZ, 1); tzset(); }
+static float battVolts() { return analogReadMilliVolts(BAT_ADC) / 1000.0f * BAT_DIVIDER; }
+static int battPct(float v) { return constrain((int)((v - 3.30f) / 0.90f * 100.0f), 0, 100); }
+
+static void pulseVibro(uint16_t ms = 35) {
+  if (!vibOn || !ms) return;
+  digitalWrite(VIBRO, HIGH); vibroOffAt = millis() + ms;
+}
+static void setLeds(int level) {  // 0..4 signal meter
+  for (int i = 0; i < 4; i++) digitalWrite(LED_PINS[i], i < level ? HIGH : LOW);
+}
+static void setRgb(bool r, bool g, bool b) {  // active-LOW
+  digitalWrite(RGB_PINS[0], r ? LOW : HIGH);
+  digitalWrite(RGB_PINS[1], g ? LOW : HIGH);
+  digitalWrite(RGB_PINS[2], b ? LOW : HIGH);
+}
+static void backlight(bool on) {
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, on ? LOW : HIGH);  // active-low
+  screenSleeping = !on;
+}
+static bool wakeTouch(uint32_t now) {
+  lastActivity = now;
+  if (!screenSleeping) return false;
+  backlight(true); uiDirty = true; return true;
+}
+
+// ---------- drawing ----------
+static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
+  gfx->setTextSize(size); gfx->setTextColor(col, BG);
+  int16_t x1, y1; uint16_t w, h;
+  gfx->getTextBounds(txt.c_str(), 0, y, &x1, &y1, &w, &h);
+  gfx->setCursor(max(4, (128 - (int)w) / 2), y);
+  gfx->print(txt);
+}
+static void frame(const char *title) {
+  gfx->fillScreen(BG);
+  gfx->drawRoundRect(1, 1, 126, 126, 5, BRIGHT);
+  gfx->drawRoundRect(3, 3, 122, 122, 4, MID);
+  gfx->fillRect(5, 5, 118, 14, DIM);
+  gfx->drawFastHLine(4, 19, 120, BRIGHT);
+  centre(8, 1, AMBER, title);
+  for (int y = 22; y < 122; y += 4) gfx->drawFastHLine(6, y, 116, 0x0120);
+}
+static void menuRow(int y, int h, uint16_t col, const String &txt, bool sel) {
+  uint16_t bg = sel ? DIM : BG;
+  gfx->fillRect(10, y - 2, 108, h, bg);
+  gfx->setTextSize(1); gfx->setTextColor(col, bg);
+  int16_t x1, y1; uint16_t w, th;
+  gfx->getTextBounds(txt.c_str(), 0, y, &x1, &y1, &w, &th);
+  gfx->setCursor(max(12, (128 - (int)w) / 2), y);
+  gfx->print(txt);
+}
+// One list renderer replaces the four near-identical menu blocks.
+static void drawList(const char *title, const char *const *items, int n,
+                     int cursor, int y0, int step, const char *selL, const char *selR) {
+  bool entering = cachedMode != mode;
+  auto row = [&](int i) {
+    bool sel = i == cursor;
+    menuRow(y0 + i * step, step - 2, sel ? AMBER : BRIGHT,
+            sel ? String(selL) + items[i] + selR : String(items[i]), sel);
+  };
+  if (entering) { frame(title); for (int i = 0; i < n; i++) row(i); }
+  else if (cursor != cachedCursor) { if (cachedCursor >= 0) row(cachedCursor); row(cursor); }
+  cachedCursor = cursor; cachedMode = mode; uiDirty = false;
+}
+static void batteryHud(int y, float v) {
+  int pct = battPct(v), segs = pct ? max(1, (pct + 19) / 20) : 0;
+  gfx->fillRect(8, y - 4, 112, 28, BG);
+  gfx->drawRect(14, y - 2, 96, 11, MID);
+  gfx->fillRect(111, y + 1, 3, 5, MID);
+  for (int i = 0; i < 5; i++)
+    gfx->fillRect(16 + i * 19, y, 14, 7,
+                  i < segs ? (pct <= 20 ? WARN : pct <= 40 ? AMBER : BRIGHT) : DIM);
+  char b[24]; snprintf(b, sizeof(b), "BAT %d%%  %.2fV", pct, v);
+  centre(y + 14, 1, pct <= 20 ? WARN : AMBER, b);
+}
+
+// ---------- RTC / time ----------
+static int daysFromCivil(int y, int m, int d) {
+  y -= m <= 2;
+  int era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  return era * 146097 + (int)(yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
+}
+static bool writeRtc(time_t epoch) {
+  struct tm t; gmtime_r(&epoch, &t);
+  Wire.beginTransmission(RTC_ADDR); Wire.write(0x02);
+  Wire.write(bin2bcd(t.tm_sec) & 0x7F); Wire.write(bin2bcd(t.tm_min) & 0x7F);
+  Wire.write(bin2bcd(t.tm_hour) & 0x3F); Wire.write(bin2bcd(t.tm_mday) & 0x3F);
+  Wire.write(t.tm_wday & 0x07); Wire.write(bin2bcd(t.tm_mon + 1) & 0x1F);
+  Wire.write(bin2bcd((t.tm_year + 1900) % 100));
+  rtcOk = Wire.endTransmission() == 0;
+  return rtcOk;
+}
+static bool readRtc() {
+  Wire.beginTransmission(RTC_ADDR); Wire.write(0x02);
+  if (Wire.endTransmission(false) || Wire.requestFrom(RTC_ADDR, (uint8_t)7) != 7) return false;
+  uint8_t sec = Wire.read();
+  if (sec & 0x80) return false;
+  int s = bcd2bin(sec & 0x7F), mi = bcd2bin(Wire.read() & 0x7F), h = bcd2bin(Wire.read() & 0x3F);
+  int d = bcd2bin(Wire.read() & 0x3F); Wire.read();
+  int mo = bcd2bin(Wire.read() & 0x1F), y = bcd2bin(Wire.read()) + 2000;
+  time_t e = (time_t)daysFromCivil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s;
+  if (e < 1700000000) return false;
+  timeval tv{e, 0}; settimeofday(&tv, nullptr); applyTz();
+  timeSynced = rtcOk = true;
+  return true;
+}
+static void applyEpoch(time_t e) {
+  if (e < 1700000000) return;
+  timeval tv{e, 0}; settimeofday(&tv, nullptr); applyTz();
+  rfStatus = writeRtc(e) ? "RTC+BLE SYNCED" : "BLE SYNC (NO RTC)";
+  timeSynced = true; uiDirty = true;
+}
+
+// ---------- prefs ----------
+static void savePrefs() {
+  prefs.begin("dionos", false);
+  prefs.putBool("vib", vibOn); prefs.putInt("bri", brightIdx);
+  prefs.putInt("aoff", autoOffIdx); prefs.putString("ssid", savedSsid);
+  prefs.putString("pass", savedPass); prefs.putBool("antp", autoNtp);
+  prefs.putBool("alm_en", alarmOn); prefs.putInt("alm_h", alarmH);
+  prefs.putInt("alm_m", alarmM); prefs.putInt("tmr_m", timerSetMin);
+  prefs.end();
+}
+static void loadPrefs() {
+  prefs.begin("dionos", true);
+  vibOn = prefs.getBool("vib", true); brightIdx = prefs.getInt("bri", 3);
+  autoOffIdx = prefs.getInt("aoff", 2); savedSsid = prefs.getString("ssid", "");
+  savedPass = prefs.getString("pass", ""); autoNtp = prefs.getBool("antp", true);
+  alarmOn = prefs.getBool("alm_en", false); alarmH = prefs.getInt("alm_h", 7);
+  alarmM = prefs.getInt("alm_m", 0); timerSetMin = prefs.getInt("tmr_m", 5);
+  prefs.end();
+  brightIdx = constrain(brightIdx, 0, 3); autoOffIdx = constrain(autoOffIdx, 0, 3);
+  alarmH = constrain(alarmH, 0, 23); alarmM = constrain(alarmM, 0, 59);
+  timerSetMin = constrain(timerSetMin, 1, 180);
+  timerRemain = (uint32_t)timerSetMin * 60000UL;
+}
+
+// ---------- radio helpers ----------
+static void radioOff() {
+  WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+  if (bleInit) NimBLEDevice::getAdvertising()->start();
+}
+static bool joinWifi() {
+  if (!savedSsid.length()) { rfStatus = "NO WIFI SAVED"; return false; }
+  if (bleInit) NimBLEDevice::getAdvertising()->stop();
+  WiFi.mode(WIFI_STA); WiFi.disconnect(true); delay(100);
+  WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 12000) delay(250);
+  if (WiFi.status() == WL_CONNECTED) return true;
+  rfStatus = "WIFI CONN FAIL"; radioOff(); return false;
+}
+static void sortScans() {
+  std::sort(scans.begin(), scans.end(),
+            [](const Scan &a, const Scan &b) { return a.rssi > b.rssi; });
+  if (!scans.empty()) setLeds(constrain((scans[0].rssi + 90) / 12, 0, 4));
+}
+static void runWifiScan() {
+  scans.clear(); rfListCur = 0; rfStatus = "SCANNING 2.4G...";
+  if (bleInit) NimBLEDevice::getAdvertising()->stop();
+  WiFi.mode(WIFI_STA); WiFi.disconnect();
+  int n = WiFi.scanNetworks(false, true);
+  lastWifi = max(n, 0);
+  for (int i = 0; i < n; i++) {
+    String ssid = WiFi.SSID(i);
+    if (!ssid.length()) continue;
+    // keep only the strongest AP per SSID
+    auto it = std::find_if(scans.begin(), scans.end(),
+                           [&](const Scan &s) { return s.full == ssid; });
+    Scan e{ssid.substring(0, 12), ssid, WiFi.RSSI(i), WiFi.channel(i)};
+    if (it == scans.end()) scans.push_back(e);
+    else if (e.rssi > it->rssi) *it = e;
+  }
+  WiFi.scanDelete(); radioOff(); sortScans();
+  if ((int)scans.size() > 12) scans.resize(12);
+  rfStatus = String("FOUND: ") + (int)scans.size() + " APS";
+  pulseVibro(45); uiDirty = true;
+}
+static void runBleScan() {
+  scans.clear(); rfListCur = 0; rfStatus = "BLE SWEEP...";
+  if (!bleInit) return;
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  scan->setActiveScan(true);
+  NimBLEScanResults r = scan->getResults(2500, false);
+  lastBle = r.getCount();
+  for (int i = 0; i < lastBle; i++) {
+    const NimBLEAdvertisedDevice *d = r.getDevice(i);
+    String name = d->getName().c_str();
+    if (!name.length()) name = d->getAddress().toString().c_str();
+    scans.push_back({name.substring(0, 12), name, d->getRSSI(), 0});
+  }
+  scan->clearResults(); sortScans();
+  if ((int)scans.size() > 12) scans.resize(12);
+  rfStatus = String("BLE: ") + lastBle + " DEVS";
+  pulseVibro(45); uiDirty = true;
+}
+static void runChannelScan() {
+  scans.clear(); memset(chanCount, 0, sizeof(chanCount));
+  rfStatus = "CHAN SWEEP...";
+  if (bleInit) NimBLEDevice::getAdvertising()->stop();
+  WiFi.mode(WIFI_STA); WiFi.disconnect();
+  int n = WiFi.scanNetworks(false, true);
+  lastWifi = max(n, 0);
+  for (int i = 0; i < n; i++) {
+    int ch = WiFi.channel(i);
+    if (ch >= 1 && ch <= 13) chanCount[ch]++;
+  }
+  WiFi.scanDelete(); radioOff();
+  rfStatus = String("APS: ") + lastWifi;
+  pulseVibro(45); uiDirty = true;
+}
+static void runGatewayPorts() {  // own gateway only
+  scans.clear(); gatewayStr = "";
+  rfStatus = "JOINING WIFI..."; uiDirty = true;
+  if (!joinWifi()) { uiDirty = true; return; }
+  IPAddress gw = WiFi.gatewayIP();
+  gatewayStr = gw.toString();
+  static const int PORTS[] = {53,80,443,22,23,8080,8443,1900,5000,7547};
+  static const char *NAMES[] = {"DNS","HTTP","HTTPS","SSH","TELNET",
+                                "HTTP-ALT","HTTPS-ALT","UPNP","UPNP-ALT","TR069"};
+  for (int i = 0; i < 10; i++) {
+    WiFiClient c;
+    if (c.connect(gw, PORTS[i], 350)) {
+      scans.push_back({String(PORTS[i]) + " " + NAMES[i], String(PORTS[i]), 0, 0});
+      c.stop();
+    }
+    delay(20);
+  }
+  radioOff();
+  rfStatus = String("OPEN: ") + (int)scans.size() + " PORTS";
+  pulseVibro(45); uiDirty = true;
+}
+static bool syncNtp(bool show) {
+  if (show) {
+    frame("WIFI NTP SYNC");
+    centre(40, 1, AMBER, savedSsid.substring(0, 16));
+    centre(62, 1, BRIGHT, "CONNECTING...");
+  }
+  bool ok = false;
+  if (joinWifi()) {
+    if (show) centre(82, 1, BRIGHT, "SYNCING NTP...");
+    esp_sntp_stop();
+    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "time.cloudflare.com");
+    esp_sntp_setservername(2, "uk.pool.ntp.org");
+    esp_sntp_set_sync_mode(SNTP_SYNC_MODE_IMMED);
+    esp_sntp_init(); applyTz();
+    uint32_t t0 = millis();
+    while (millis() - t0 < 12000) {
+      if (esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED &&
+          time(nullptr) >= 1735689600) {
+        rfStatus = writeRtc(time(nullptr)) ? "NTP+RTC SYNCED" : "NTP OK (NO RTC)";
+        timeSynced = ok = true; break;
+      }
+      delay(250);
+    }
+    esp_sntp_stop();
+    if (!ok) rfStatus = "NTP TIMEOUT";
+    radioOff();
+  }
+  if (show) {
+    frame("WIFI NTP SYNC");
+    centre(54, 1, ok ? BRIGHT : WARN, rfStatus);
+    pulseVibro(ok ? 60 : 120); delay(900);
+  }
+  uiDirty = true;
+  return ok;
+}
+
+// ---------- BLE UART ----------
+static void pushAlert(const String &title, const String &body) {
+  alerts[2] = alerts[1]; alerts[1] = alerts[0];
+  alerts[0] = {title.length() ? title : "ALERT", body};
+  pulseVibro(90);
+}
+static String jsonField(const String &j, const char *key) {
+  String pat = String("\"") + key + "\":\"";
+  int s = j.indexOf(pat);
+  if (s < 0) return "";
+  s += pat.length();
+  int e = j.indexOf('"', s);
+  return e < 0 ? "" : j.substring(s, e);
+}
+static void handleBle(const String &raw) {
+  String line = raw; line.trim();
+  if (!line.length()) return;
+  wakeTouch(millis());
+  if (line.equalsIgnoreCase("hello")) {
+    if (bleConn && txChar) { txChar->setValue((const uint8_t *)"hello;", 6); txChar->notify(); }
+    return;
+  }
+  int t = line.indexOf("setTime("), e = line.indexOf(')', t);
+  if (t >= 0 && e > t) { applyEpoch((time_t)line.substring(t + 8, e).toDouble()); return; }
+  bool digits = line.length() >= 10 && line.length() <= 13;
+  for (size_t i = 0; digits && i < line.length(); i++) digits = isDigit(line[i]);
+  if (digits) {
+    unsigned long long v = strtoull(line.c_str(), nullptr, 10);
+    applyEpoch((time_t)(v > 100000000000ULL ? v / 1000ULL : v));
+    return;
+  }
+  String title = jsonField(line, "title"), body = jsonField(line, "body");
+  if (title.length() || body.length()) {
+    pushAlert(title, body); mode = M_ALERTS; uiDirty = true;
+  }
+}
+class SrvCb : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *, NimBLEConnInfo &) override { bleConn = true; uiDirty = true; }
+  void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override { bleConn = false; uiDirty = true; }
+};
+class RxCb : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &) override {
+    NimBLEAttValue v = c->getValue();
+    String chunk((const char *)v.data(), v.size());
+    if (chunk.indexOf("notify") >= 0 || chunk.indexOf("setTime(") >= 0) handleBle(chunk);
+    for (char ch : chunk) {
+      if (ch == ';' || ch == '\n' || ch == '\r') {
+        if (rxBuf.length()) { handleBle(rxBuf); rxBuf = ""; }
+      } else if ((rxBuf += ch).length() > 512) rxBuf = "";
+    }
+  }
+};
+static void setupBle() {
+  NimBLEDevice::init(DEVICE_NAME);
+  NimBLEServer *srv = NimBLEDevice::createServer();
+  srv->setCallbacks(new SrvCb());
+  NimBLEService *svc = srv->createService(SVC_UUID);
+  txChar = svc->createCharacteristic(TX_UUID, NIMBLE_PROPERTY::NOTIFY);
+  svc->createCharacteristic(RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR)
+     ->setCallbacks(new RxCb());
+  NimBLEAdvertisementData adv;
+  adv.setName(DEVICE_NAME);
+  adv.addServiceUUID(NimBLEUUID(SVC_UUID));
+  NimBLEDevice::getAdvertising()->setAdvertisementData(adv);
+  NimBLEDevice::getAdvertising()->start();
+  bleInit = true;
+}
+
+// ---------- ringing / clocks ----------
+static void startRinging(uint32_t now, const char *label) {
+  ringing = true; ringingDrawn = false; ringingLabel = label;
+  ringEndAt = now + 15000; nextRingAt = now;
+  wakeTouch(now);
+  digitalWrite(VIBRO, HIGH); vibroOffAt = now + 400;  // timer ignores VIB toggle
+  setRgb(true, false, false);
+  uiDirty = true;
+}
+static void stopRinging() {
+  ringing = false; digitalWrite(VIBRO, LOW); vibroOffAt = 0;
+  setRgb(false, false, false); uiDirty = true;
+}
+static void updateClocks(uint32_t now) {
+  if (timerRun) {
+    uint32_t d = now - timerLast;
+    if (d >= timerRemain) {
+      timerRemain = 0; timerRun = false;
+      pushAlert("TIMER", "Countdown complete");
+      startRinging(now, "TIMER DONE");
+    } else timerRemain -= d;
+  }
+  timerLast = now;
+  if (swRun) swElapsed += now - swLast;
+  swLast = now;
+  if (timeSynced && alarmOn) {
+    time_t s = time(nullptr); struct tm *t = localtime(&s);
+    if (t->tm_year >= 120 && t->tm_hour == alarmH && t->tm_min == alarmM &&
+        alarmFiredDay != t->tm_yday) {
+      alarmFiredDay = t->tm_yday;
+      pushAlert("ALARM", "Wake buzz");
+      startRinging(now, "ALARM");
+    }
+  }
+  if (ringing) {
+    if ((int32_t)(now - ringEndAt) >= 0) stopRinging();
+    else if ((int32_t)(now - nextRingAt) >= 0) {
+      digitalWrite(VIBRO, HIGH); vibroOffAt = now + 400; nextRingAt = now + 650;
+    }
+  }
+}
+
+// ---------- watch face ----------
+static void drawWatch(struct tm *t, float vbat) {
+  bool full = uiDirty || cachedMode != M_WATCH;
+  if (!full && t->tm_sec == cachedSec && fabsf(vbat - cachedVolts) < 0.05f) return;
+  if (full) {
+    frame("DIONOS");
+    // minute tick ring
+    for (int i = 0; i < 60; i++) {
+      float a = i * 0.10472f - 1.5708f;
+      int r1 = (i % 5 == 0) ? 27 : 30;
+      gfx->drawLine(64 + cosf(a) * r1, 52 + sinf(a) * r1,
+                    64 + cosf(a) * 32, 52 + sinf(a) * 32,
+                    i % 5 == 0 ? MID : DIM);
+    }
+  }
+  // seconds sweep dot on the ring
+  float a = t->tm_sec * 0.10472f - 1.5708f;
+  gfx->fillCircle(64, 52, 25, BG);
+  gfx->fillCircle(64 + cosf(a) * 29, 52 + sinf(a) * 29, 2, AMBER);
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%02d:%02d", t->tm_hour, t->tm_min);
+  centre(40, 3, BRIGHT, buf);
+  snprintf(buf, sizeof(buf), ":%02d", t->tm_sec);
+  centre(66, 1, MID, buf);
+  static const char *DAYS[] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
+  snprintf(buf, sizeof(buf), "%s %02d/%02d/%04d", DAYS[t->tm_wday % 7],
+           t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
+  gfx->fillRect(8, 82, 112, 11, BG);
+  centre(84, 1, AMBER, buf);
+  batteryHud(98, vbat);
+  bool charging = digitalRead(CHRG_IN) == LOW;
+  bool usb = digitalRead(USB_DETECT) == HIGH;
+  snprintf(buf, sizeof(buf), "%s %s%s%s", timeSynced ? (rtcOk ? "RTC" : "NTP") : "LOC",
+           bleConn ? "LINK" : "SCAN", charging ? " CHG" : usb ? " USB" : "",
+           (timerRun || alarmOn) ? " *" : "");
+  gfx->fillRect(6, 116, 116, 10, BG);
+  centre(117, 1, MID, buf);
+  cachedMode = M_WATCH; cachedSec = t->tm_sec; cachedVolts = vbat; uiDirty = false;
+}
+
+// ---------- render ----------
+static void drawRadar() {
+  const int cx = 64, cy = 66, R = 36;
+  gfx->drawCircle(cx, cy, 12, DIM); gfx->drawCircle(cx, cy, 24, DIM);
+  gfx->drawCircle(cx, cy, R, MID);
+  gfx->drawFastHLine(cx - R, cy, R * 2, DIM);
+  gfx->drawFastVLine(cx, cy - R, R * 2, DIM);
+  for (size_t i = 0; i < scans.size(); i++) {
+    float norm = constrain((scans[i].rssi + 100) / 65.0f, 0.15f, 1.0f);
+    float r = (1.0f - norm) * (R - 4), ang = i * 0.5236f + 0.25f;
+    gfx->fillCircle(cx + cosf(ang) * r, cy + sinf(ang) * r, 2,
+                    scans[i].rssi > -60 ? AMBER : BRIGHT);
+  }
+  gfx->drawLine(cx, cy, cx + cosf(radarAngle) * R, cy + sinf(radarAngle) * R, BRIGHT);
+  gfx->fillCircle(cx, cy, 2, AMBER);
+  radarAngle = fmodf(radarAngle + 0.35f, 6.28318f);
+}
+
+static void render(uint32_t now) {
+  if (screenSleeping) return;
+  time_t s = time(nullptr); struct tm *t = localtime(&s);
+  float vbat = battVolts();
+
+  if (ringing) {
+    if (!ringingDrawn) {
+      frame(ringingLabel.c_str());
+      centre(48, 2, WARN, "BUZZ!");
+      centre(80, 1, BRIGHT, "CLK/BACK: STOP");
+      ringingDrawn = true; cachedMode = (Mode)-1;
+    }
+    return;
+  }
+  if (mode == M_WATCH) { drawWatch(t, vbat); return; }
+  if (mode == M_MENU)  { drawList("MENU", MENU, countOf(MENU), menuCur, 23, 14, "> ", " <"); return; }
+  if (mode == M_CLOCKS){ drawList("CLOCKS", CLOCKS, countOf(CLOCKS), clockCur, 36, 22, "> ", " <"); return; }
+  if (mode == M_RF_MENU){ drawList("RF TOOLS", RF, countOf(RF), rfCur, 26, 15, "[", "]"); return; }
+
+  if (mode == M_RF_RUN && rfCur == 2) {  // radar animates
+    if (uiDirty || cachedMode != mode) { frame("RSSI RADAR"); cachedMode = mode; uiDirty = false; }
+    if (now - lastRadar >= 90) {
+      gfx->fillRect(24, 26, 80, 82, BG); drawRadar(); lastRadar = now;
+    }
+    return;
+  }
+  if (mode == M_TIMER || mode == M_STOPWATCH) {
+    uint32_t ms = mode == M_TIMER ? timerRemain : swElapsed;
+    char big[16], sub[28];
+    snprintf(big, sizeof(big), "%02lu:%02lu.%lu", (unsigned long)(ms / 60000),
+             (unsigned long)((ms / 1000) % 60), (unsigned long)((ms % 1000) / 100));
+    if (mode == M_TIMER)
+      snprintf(sub, sizeof(sub), "SET:%dM  %s", timerSetMin, timerRun ? "RUN" : "PAUSE");
+    else
+      snprintf(sub, sizeof(sub), "LAP %02lu:%02lu.%lu", (unsigned long)(swLap / 60000),
+               (unsigned long)((swLap / 1000) % 60), (unsigned long)((swLap % 1000) / 100));
+    static String lastBig, lastSub;
+    if (cachedMode != mode) {
+      frame(mode == M_TIMER ? "TIMER" : "STOPWATCH");
+      centre(109, 1, MID, mode == M_TIMER ? "BACK:RESET/EXIT" : "BACK:CLOCKS");
+      lastBig = lastSub = "";
+    }
+    if (big != lastBig) { centre(42, 2, BRIGHT, big); lastBig = big; }
+    if (sub != lastSub) {
+      gfx->fillRect(8, 72, 112, 30, BG);
+      centre(74, 1, AMBER, sub);
+      centre(94, 1, MID, mode == M_TIMER ? (timerRun ? "CLK:PAUSE" : "L/R:MIN CLK:GO")
+                                         : (swRun ? "CLK:LAP/STOP" : "CLK:GO L/R:CLR"));
+      lastSub = sub;
+    }
+    cachedMode = mode; uiDirty = false; return;
+  }
+  if (mode == M_OPTIONS) {
+    String lines[6] = {"WIFI SETUP", String("AUTO NTP: ") + (autoNtp ? "ON" : "OFF"),
+      String("VIB: ") + (vibOn ? "ON" : "OFF"), String("SLEEP: ") + AUTO_OFF_L[autoOffIdx],
+      "REBOOT WATCH", "SLEEP NOW"};
+    int key = (autoNtp ? 1 : 0) | (vibOn ? 2 : 0) | (autoOffIdx << 4);
+    bool entering = cachedMode != mode;
+    if (entering) frame("OPTIONS");
+    if (entering || key != cachedStateKey || optCur != cachedCursor) {
+      for (int i = 0; i < 6; i++) {
+        bool sel = i == optCur;
+        menuRow(24 + i * 16, 13, i == 5 ? WARN : sel ? AMBER : BRIGHT,
+                sel ? "> " + lines[i] + " <" : lines[i], sel);
+      }
+      cachedCursor = optCur; cachedStateKey = key;
+    }
+    cachedMode = mode; uiDirty = false; return;
+  }
+  if (mode == M_WIFI_PASS) {
+    static String lastTail; static int lastCur = -1;
+    if (cachedMode != mode) {
+      frame("PASS ENTRY");
+      centre(24, 1, MID, selectedSsid.substring(0, 16));
+      gfx->drawRect(8, 38, 112, 16, MID);
+      centre(94, 1, BRIGHT, "HOLD L/R:FAST SCRL");
+      centre(109, 1, MID, "CLK:ADD  BACK:EX");
+      lastTail = "\x01"; lastCur = -1;
+    }
+    String tail = enteredPass.length() > 16
+                    ? enteredPass.substring(enteredPass.length() - 16) : enteredPass;
+    if (tail != lastTail) {
+      gfx->fillRect(9, 39, 110, 14, BG);
+      centre(42, 1, BRIGHT, tail.length() ? tail : "<EMPTY>");
+      lastTail = tail;
+    }
+    if (passCur != lastCur) {
+      String tok = passCur == PASS_DEL ? "[DEL]" : passCur == PASS_OK ? "[OK / SAVE]"
+                 : PASS_CHARS[passCur] == ' ' ? "[SPACE]"
+                 : String("[ ") + PASS_CHARS[passCur] + " ]";
+      gfx->fillRect(8, 64, 112, 22, BG);
+      centre(68, 2, AMBER, tok);
+      lastCur = passCur;
+    }
+    cachedMode = mode; uiDirty = false; return;
+  }
+
+  if (!uiDirty && cachedMode == mode) return;
+  char b[32];
+  switch (mode) {
+    case M_ALARM:
+      frame("ALARM");
+      snprintf(b, sizeof(b), "%02d:%02d", alarmH, alarmM);
+      centre(38, 3, BRIGHT, b);
+      centre(76, 1, alarmOn ? AMBER : MID, alarmOn ? "STATE: ON" : "STATE: OFF");
+      centre(94, 1, MID, "L:-15M  R:+15M");
+      centre(109, 1, MID, "CLK:TOGGLE BACK:EX");
+      break;
+    case M_TIME:
+      frame("TIME SYNC");
+      centre(25, 1, BRIGHT, "WIFI:" + (savedSsid.length() ? savedSsid.substring(0, 14) : String("<NONE>")));
+      centre(40, 1, AMBER, rfStatus);
+      centre(55, 1, MID, autoNtp ? "AUTO BOOT: ON" : "AUTO BOOT: OFF");
+      centre(72, 1, BRIGHT, "CLK:SYNC  L:-1H R:+1H");
+      centre(90, 1, MID, "OPTIONS->WIFI SCAN");
+      centre(106, 1, MID, "BACK: STAT");
+      break;
+    case M_WIFI_PICK: {
+      frame("SELECT WIFI");
+      if (scans.empty()) {
+        centre(56, 1, WARN, "NO NETWORKS FOUND");
+        centre(98, 1, MID, "BACK: RETURN");
+      } else {
+        int total = scans.size(), start = constrain(wifiCur - 2, 0, max(0, total - 5));
+        for (int i = start, row = 0; i < min(total, start + 5); i++, row++) {
+          int y = 26 + row * 16;
+          String line = scans[i].label + " " + scans[i].rssi;
+          if (i == wifiCur) { gfx->fillRect(8, y - 2, 112, 13, DIM); centre(y, 1, AMBER, ">" + line); }
+          else centre(y, 1, BRIGHT, line);
+        }
+        centre(110, 1, MID, "CLK:PASS  BACK:EX");
+      }
+      break;
+    }
+    case M_SYS:
+      frame("SYS INFO");
+      snprintf(b, sizeof(b), "BAT: %d%% %.2fV", battPct(vbat), vbat); centre(24, 1, AMBER, b);
+      snprintf(b, sizeof(b), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024)); centre(40, 1, BRIGHT, b);
+      snprintf(b, sizeof(b), "RTC:%s BLE:%s", rtcOk ? "OK" : "NO", bleConn ? "LINK" : "SCAN"); centre(56, 1, MID, b);
+      snprintf(b, sizeof(b), "CHG:%s USB:%s", digitalRead(CHRG_IN) == LOW ? "YES" : "NO",
+               digitalRead(USB_DETECT) == HIGH ? "YES" : "NO"); centre(72, 1, BRIGHT, b);
+      snprintf(b, sizeof(b), "UP: %lu MIN", (unsigned long)(millis() / 60000)); centre(88, 1, MID, b);
+      centre(106, 1, MID, "BACK: STAT");
+      break;
+    case M_RF_RUN:
+      frame(RF[rfCur]);
+      centre(25, 1, AMBER, rfStatus);
+      if (rfCur == 3) {  // channel graph
+        int mx = 1;
+        for (int ch = 1; ch <= 13; ch++) mx = max(mx, chanCount[ch]);
+        for (int ch = 1; ch <= 13; ch++) {
+          int x = 14 + (ch - 1) * 8, h = chanCount[ch] * 48 / mx;
+          gfx->drawRect(x, 44, 6, 48, DIM);
+          if (h) gfx->fillRect(x, 92 - h, 6, h, (ch == 1 || ch == 6 || ch == 11) ? AMBER : BRIGHT);
+          gfx->setTextSize(1); gfx->setTextColor(MID, BG);
+          gfx->setCursor(x + 1, 96); gfx->print(ch % 10);
+        }
+        centre(109, 1, MID, "AMBER=1/6/11");
+      } else if (rfCur == 5) {
+        snprintf(b, sizeof(b), "LAST WIFI: %d", lastWifi); centre(48, 1, BRIGHT, b);
+        snprintf(b, sizeof(b), "LAST BLE : %d", lastBle); centre(66, 1, MID, b);
+        centre(86, 1, BRIGHT, "CLK: BLE SCAN");
+      } else if (scans.empty()) {
+        centre(58, 1, MID, rfCur == 4 ? "NO OPEN PORTS" : "CLICK TO EXECUTE");
+        if (gatewayStr.length()) centre(74, 1, MID, "GW " + gatewayStr);
+      } else {
+        int total = scans.size(), start = constrain(rfListCur - 2, 0, max(0, total - 5));
+        for (int i = start, row = 0; i < min(total, start + 5); i++, row++) {
+          String line = scans[i].label;
+          if (rfCur == 0) line += " c" + String(scans[i].channel) + " " + scans[i].rssi;
+          else if (rfCur == 1) line += " " + String(scans[i].rssi);
+          centre(42 + row * 13, 1, i == rfListCur ? AMBER : BRIGHT,
+                 (i == rfListCur ? ">" : " ") + line);
+        }
+        if (gatewayStr.length()) centre(109, 1, MID, "GW " + gatewayStr);
+      }
+      if (rfCur != 3) centre(112, 1, MID, "L/R:SCROLL BACK:RET");
+      break;
+    case M_ALERTS:
+      frame("ALERT LOG");
+      for (int i = 0; i < 3; i++) {
+        centre(28 + i * 26, 1, i == 0 ? AMBER : MID, alerts[i].title.substring(0, 18));
+        centre(39 + i * 26, 1, BRIGHT, alerts[i].body.substring(0, 18));
+      }
+      break;
+    default: break;
+  }
+  cachedMode = mode; uiDirty = false;
+}
+
+// ---------- buttons ----------
+struct Btn { int pin; bool lastRaw = false, stable = false;
+             uint32_t changedAt = 0, pressedAt = 0, lastRepeat = 0; };
+static Btn bL{LEVER_L}, bR{LEVER_R}, bPush{LEVER_PUSH}, bBack{BTN_BACK};
+static bool btnEdge(Btn &b, uint32_t now) {
+  bool raw = digitalRead(b.pin) == HIGH;
+  if (raw != b.lastRaw) { b.lastRaw = raw; b.changedAt = now; }
+  if (now - b.changedAt >= 60 && raw != b.stable) {
+    b.stable = raw;
+    if (raw) { b.pressedAt = b.lastRepeat = now; return true; }
+  }
+  return false;
+}
+static bool btnRepeat(Btn &b, uint32_t now, bool &isRep) {
+  if (btnEdge(b, now)) { isRep = false; return true; }
+  if (!b.stable) return false;
+  uint32_t held = now - b.pressedAt;
+  if (held < 350) return false;
+  uint32_t gap = held > 2200 ? 45 : held > 1500 ? 75 : held > 900 ? 120 : 220;
+  if (now - b.lastRepeat >= gap) { b.lastRepeat = now; isRep = true; return true; }
+  return false;
+}
+static void adjustAlarm(int delta) {
+  int total = wrap(alarmH * 60 + alarmM + delta, 1440);
+  alarmH = total / 60; alarmM = total % 60; alarmFiredDay = -1; savePrefs();
+}
+static void runRfTool() {
+  if (rfCur == 0) runWifiScan();
+  else if (rfCur == 1 || rfCur == 5) runBleScan();
+  else if (rfCur == 2) { if (scans.empty()) runBleScan(); }
+  else if (rfCur == 3) runChannelScan();
+  else if (rfCur == 4) runGatewayPorts();
+}
+static void startWifiPick() {
+  frame("SCANNING WIFI"); centre(56, 1, BRIGHT, "PLEASE WAIT...");
+  runWifiScan(); wifiCur = 0; mode = M_WIFI_PICK;
+}
+
+// ---------- setup / loop ----------
+void setup() {
+  pinMode(VIBRO, OUTPUT); digitalWrite(VIBRO, LOW);
+  for (int p : LED_PINS) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  for (int p : RGB_PINS) { pinMode(p, OUTPUT); digitalWrite(p, HIGH); }
+  for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) pinMode(p, INPUT_PULLDOWN);
+  pinMode(CHRG_IN, INPUT_PULLUP);
+  pinMode(USB_DETECT, INPUT_PULLDOWN);
+  Serial.begin(115200);
+  analogReadResolution(12);
+  analogSetPinAttenuation(BAT_ADC, ADC_11db);
+  loadPrefs(); applyTz(); backlight(false);
+  Wire.begin(I2C_SDA, I2C_SCL);
+  readRtc();
+  pinMode(TFT_RST, OUTPUT);
+  digitalWrite(TFT_RST, LOW); delay(120);
+  digitalWrite(TFT_RST, HIGH); delay(240);
+  bus->begin(8000000); gfx->begin(8000000);
+  gfx->displayOn(); gfx->invertDisplay(true);
+
+  backlight(true);
+  gfx->fillScreen(BG);
+  gfx->drawRoundRect(2, 2, 124, 124, 6, BRIGHT);
+  centre(20, 2, BRIGHT, "DIONOS");
+  centre(42, 1, AMBER, "ROBCO-ORION v2.7");
+  gfx->drawRect(11, 74, 106, 12, MID);
+  for (int i = 0; i <= 100; i++) {
+    gfx->fillRect(12, 75, 104 * i / 100, 10, BRIGHT);
+    setLeds(i / 25);
+    if (i % 5 == 0) {
+      char b[16]; snprintf(b, sizeof(b), "BOOT %d%%", i);
+      gfx->fillRect(10, 94, 108, 12, BG); centre(94, 1, MID, b);
+    }
+    delay(60);
+  }
+  setLeds(0); pulseVibro(50); delay(940);
+
+  setupBle();
+  if (autoNtp && savedSsid.length()) syncNtp(true);
+  lastActivity = timerLast = swLast = millis();
+  uiDirty = true; render(millis());
+}
+
+void loop() {
+  uint32_t now = millis();
+  if (vibroOffAt && (int32_t)(now - vibroOffAt) >= 0) {
+    digitalWrite(VIBRO, LOW); vibroOffAt = 0;
+  }
+  updateClocks(now);
+  uint32_t timeout = AUTO_OFF[autoOffIdx];
+  if (!ringing && !screenSleeping && timeout && now - lastActivity >= timeout)
+    backlight(false);
+
+  bool rep = false;
+  // Lever: left = down/next, right = up/prev (as in original)
+  for (int dir = 0; dir < 2; dir++) {
+    Btn &b = dir == 0 ? bL : bR;
+    int step = dir == 0 ? 1 : -1;
+    if (!btnRepeat(b, now, rep)) continue;
+    bool wasSleeping = wakeTouch(now);
+    if (ringing) { stopRinging(); continue; }
+    if (wasSleeping) continue;
+    if (!rep) pulseVibro(20);
+    switch (mode) {
+      case M_MENU: menuCur = wrap(menuCur + step, countOf(MENU)); break;
+      case M_CLOCKS: clockCur = wrap(clockCur + step, countOf(CLOCKS)); break;
+      case M_RF_MENU: rfCur = wrap(rfCur + step, countOf(RF)); break;
+      case M_OPTIONS: optCur = wrap(optCur + step, 6); break;
+      case M_TIMER:
+        if (!timerRun) {
+          timerSetMin = constrain(timerSetMin - step * (rep ? 5 : 1), 1, 180);
+          timerRemain = (uint32_t)timerSetMin * 60000UL; savePrefs();
+        } break;
+      case M_STOPWATCH: if (!swRun) swElapsed = swLap = 0; break;
+      case M_ALARM: adjustAlarm(-step * (rep ? 60 : 15)); break;
+      case M_TIME: {
+        time_t s = time(nullptr);
+        if (s >= 1700000000) {
+          s -= step * 3600; timeval tv{s, 0}; settimeofday(&tv, nullptr); applyTz();
+          rfStatus = writeRtc(s) ? (step > 0 ? "TRIM -1H RTC" : "TRIM +1H RTC") : "TRIMMED";
+        } } break;
+      case M_WIFI_PICK:
+        if (!scans.empty()) wifiCur = wrap(wifiCur + step, scans.size());
+        break;
+      case M_RF_RUN:
+        if (!scans.empty()) rfListCur = wrap(rfListCur + step, scans.size());
+        break;
+      case M_WIFI_PASS: passCur = wrap(passCur + step, PASS_TOTAL); break;
+      default:
+        if (!rep) mode = dir == 0 ? M_MENU : M_RF_MENU;
+        break;
+    }
+    uiDirty = true;
+  }
+
+  if (btnEdge(bPush, now)) {
+    bool wasSleeping = wakeTouch(now);
+    if (ringing) stopRinging();
+    else if (!wasSleeping) {
+      pulseVibro(30);
+      switch (mode) {
+        case M_WATCH: mode = M_MENU; break;
+        case M_MENU: {
+          static const Mode dest[] = {M_WATCH,M_CLOCKS,M_TIME,M_SYS,M_RF_MENU,M_ALERTS,M_OPTIONS};
+          mode = dest[menuCur]; break;
+        }
+        case M_CLOCKS: mode = clockCur == 0 ? M_TIMER : clockCur == 1 ? M_STOPWATCH : M_ALARM; break;
+        case M_TIMER:
+          if (!timerRemain) timerRemain = (uint32_t)timerSetMin * 60000UL;
+          timerRun = !timerRun; timerLast = now; break;
+        case M_STOPWATCH:
+          if (!swRun) { swRun = true; swLast = now; }
+          else { swLap = swElapsed; swRun = false; }
+          break;
+        case M_ALARM: alarmOn = !alarmOn; alarmFiredDay = -1; savePrefs(); break;
+        case M_TIME:
+          if (savedSsid.length()) syncNtp(true); else startWifiPick();
+          break;
+        case M_WIFI_PICK:
+          if (!scans.empty()) {
+            selectedSsid = scans[wifiCur].full;
+            enteredPass = ""; passCur = 0; mode = M_WIFI_PASS;
+          } break;
+        case M_WIFI_PASS:
+          if (passCur == PASS_DEL) { if (enteredPass.length()) enteredPass.remove(enteredPass.length() - 1); }
+          else if (passCur == PASS_OK) {
+            savedSsid = selectedSsid; savedPass = enteredPass; savePrefs();
+            syncNtp(true); mode = M_TIME;
+          } else enteredPass += PASS_CHARS[passCur];
+          break;
+        case M_RF_MENU: mode = M_RF_RUN; runRfTool(); break;
+        case M_RF_RUN: runRfTool(); break;
+        case M_OPTIONS:
+          if (optCur == 0) startWifiPick();
+          else if (optCur == 1) { autoNtp = !autoNtp; savePrefs(); }
+          else if (optCur == 2) { vibOn = !vibOn; savePrefs(); pulseVibro(45); }
+          else if (optCur == 3) { autoOffIdx = wrap(autoOffIdx + 1, 4); savePrefs(); }
+          else if (optCur == 4) { pulseVibro(60); delay(80); ESP.restart(); }
+          else { pulseVibro(80); delay(100); digitalWrite(VIBRO, LOW); backlight(false); mode = M_WATCH; }
+          break;
+        default: break;
+      }
+      uiDirty = true;
+    }
+  }
+
+  if (btnEdge(bBack, now)) {
+    bool wasSleeping = wakeTouch(now);
+    if (ringing) stopRinging();
+    else if (!wasSleeping) {
+      pulseVibro(20);
+      if (mode == M_TIMER && !timerRun &&
+          timerRemain != (uint32_t)timerSetMin * 60000UL)
+        timerRemain = (uint32_t)timerSetMin * 60000UL;
+      else if (mode == M_TIMER || mode == M_STOPWATCH || mode == M_ALARM) mode = M_CLOCKS;
+      else if (mode == M_CLOCKS) mode = M_MENU;
+      else if (mode == M_WIFI_PASS) mode = M_WIFI_PICK;
+      else if (mode == M_WIFI_PICK) mode = M_OPTIONS;
+      else if (mode == M_RF_RUN) { mode = M_RF_MENU; setLeds(0); }
+      else mode = mode != M_WATCH ? M_WATCH : M_MENU;
+      uiDirty = true;
+    }
+  }
+  if (bBack.stable && now - bBack.pressedAt >= 1500) {
+    pulseVibro(80); delay(100); digitalWrite(VIBRO, LOW);
+    backlight(false); mode = M_WATCH; uiDirty = true;
+    bBack.pressedAt = now;  // don't retrigger every loop
+  }
+
+  if (now - lastTick >= 90) { render(now); lastTick = now; }
+  delay(10);
+}
