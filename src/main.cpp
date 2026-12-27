@@ -139,7 +139,7 @@ static int cachedSec = -1;
 static float cachedVolts = -1;
 static float battCal = 2.0f;
 static String wxCond = "", wxLoc = "", musTrack = "", musArtist = "";
-static int wxTempC = 999, wxHum = -1, phoneBatt = -1;
+static int wxTempC = 999, wxHum = -1;
 static bool musPlaying = false;
 static volatile int deauthCount = 0;
 static int wardriveTotal = 0;
@@ -1096,7 +1096,6 @@ static void handleBle(const String &raw) {
     musPlaying = jsonField(line, "state") == "play";
     uiDirty = true; return;
   }
-  if (type == "batt") { phoneBatt = (int)jsonNum(line, "v", -1); uiDirty = true; return; }
   if (type == "nav") {
     navInstr = jsonField(line, "instr");
     navDist = jsonField(line, "distance");
@@ -1248,8 +1247,8 @@ static void drawWatch(struct tm *t, float vbat) {
   if (battCh) { batteryHud(75, vbat); lastPct = pct; }
   if (footCh) {
     if (wxTempC != 999)
-      snprintf(buf, sizeof(buf), "%s %dC PH:%d%%", bleConn ? "LINK" : "SCAN",
-               wxTempC, phoneBatt >= 0 ? phoneBatt : 0);
+      snprintf(buf, sizeof(buf), "%s %dC %s", bleConn ? "LINK" : "SCAN",
+               wxTempC, wxLoc.substring(0, 8).c_str());
     else
       snprintf(buf, sizeof(buf), "%s %s%s CLK:MENU",
                timeSynced ? (rtcOk ? "RTC" : "NTP") : "LOC",
@@ -1732,7 +1731,9 @@ static void render(uint32_t now) {
         centre(26, 1, AMBER, String(b).substring(0, 20));
         centre(38, 1, MID, (wxLoc + (wxHum >= 0 ? " HUM " + String(wxHum) + "%" : "")).substring(0, 20));
       } else centre(30, 1, MID, "NO WEATHER YET");
-      centre(54, 1, BRIGHT, phoneBatt >= 0 ? "PHONE BAT " + String(phoneBatt) + "%" : "PHONE BAT --");
+      { float v = battVolts();
+        snprintf(b, sizeof(b), "%s BAT %d%%", bleConn ? "LINK" : "NO LINK", battPct(v));
+        centre(54, 1, BRIGHT, b); }
       centre(72, 1, musPlaying ? BRIGHT : MID,
              (musTrack.length() ? musTrack : String("NO MUSIC")).substring(0, 20));
       centre(84, 1, MID, musArtist.substring(0, 20));
@@ -1918,6 +1919,15 @@ void loop() {
     pulseVibro(35);
     metroNext = now + 60000 / metroBpm;
   }
+  static uint32_t statusAt = 0; static bool wasConn = false;
+  if (bleConn && (!wasConn || now - statusAt >= 300000)) {
+    statusAt = now;
+    float v = battVolts();
+    char m[64];
+    snprintf(m, sizeof(m), "{\"t\":\"status\",\"bat\":%d,\"volt\":%.2f,\"chg\":0}", battPct(v), v);
+    sendGb(m);
+  }
+  wasConn = bleConn;
   if (!batHistAt || now - batHistAt >= 600000) {
     batHistAt = now;
     if (batHistN < 48) batHist[batHistN++] = battPct(battVolts());
