@@ -37,9 +37,25 @@ static volatile bool bleConnected = false;
 static bool oldBleConnected = false;
 static bool timeSynced = false;
 
+static bool probeActive = false;
+static uint8_t probeIdx = 0;
+static uint32_t lastProbeMs = 0;
+static const char *const PROBE_REPLIES[] = {
+  "hello;",
+  "hello\n",
+  "ok;",
+  "ver:1.0.0;",
+  "ver:2.0.0;",
+  "fw:1.0.0;",
+  "1;",
+  "ready;"
+};
+static constexpr size_t PROBE_COUNT = sizeof(PROBE_REPLIES) / sizeof(PROBE_REPLIES[0]);
+
 static String rxBuffer = "";
 static String lastRxText = "NONE";
 static String lastRxHex  = "";
+static String lastTxSent = "NONE";
 static uint32_t rxCount  = 0;
 static String lastNotifTitle = "NO ALERTS";
 static String lastNotifBody  = "";
@@ -70,10 +86,21 @@ static String bytesToHex(const uint8_t *data, size_t len) {
   return out;
 }
 
+static String bytesToAsciiPreview(const uint8_t *data, size_t len) {
+  String out;
+  out.reserve(len);
+  for (size_t i = 0; i < len && out.length() < 16; i++) {
+    char c = static_cast<char>(data[i]);
+    out += (c >= 32 && c <= 126) ? c : '.';
+  }
+  return out;
+}
+
 static void sendBleTx(const char *msg) {
   if (!bleConnected || pTxCharacteristic == nullptr) return;
   pTxCharacteristic->setValue(reinterpret_cast<const uint8_t *>(msg), strlen(msg));
   pTxCharacteristic->notify();
+  lastTxSent = msg;
   Serial.printf("BLE TX: %s\n", msg);
 }
 
@@ -111,24 +138,20 @@ static void handleBlePacket(const String &raw) {
   line.trim();
   if (line.length() == 0) return;
 
-  lastRxText = line;
   Serial.printf("BLE CMD: %s\n", line.c_str());
 
-  // CircuitMess Connect handshake discovered from 68656C6C6F3B ("hello;")
   if (line.equalsIgnoreCase("hello")) {
-    sendBleTx("hello;");
-    return;
-  }
-  if (line.equals("1")) {
-    sendBleTx("1;");
-    return;
-  }
-  if (line.startsWith("ver") || line.indexOf("version") >= 0) {
-    sendBleTx("ver:1.0.0;");
+    probeActive = true;
+    probeIdx = 0;
+    lastProbeMs = millis() - 1500;
     return;
   }
 
-  // Gadgetbridge / Bangle-style setTime(<epoch>)
+  // Stop probing as soon as the app sends something other than hello;
+  if (rxCount > 1) {
+    probeActive = false;
+  }
+
   int tIdx = line.indexOf("setTime(");
   if (tIdx >= 0) {
     int endIdx = line.indexOf(")", tIdx);
@@ -138,7 +161,6 @@ static void handleBlePacket(const String &raw) {
     }
   }
 
-  // Raw 10-digit Unix timestamp fallback
   bool allDigits = line.length() >= 10 && line.length() <= 13;
   for (size_t i = 0; allDigits && i < line.length(); i++) {
     if (!isDigit(line[i])) allDigits = false;
@@ -149,7 +171,6 @@ static void handleBlePacket(const String &raw) {
     applyEpochTime((time_t)v);
   }
 
-  // JSON notification payload
   if (line.indexOf("notify") >= 0 || line.indexOf("\"title\"") >= 0 || line.indexOf("\"body\"") >= 0) {
     String title = extractJsonField(line, "title");
     String body  = extractJsonField(line, "body");
@@ -160,7 +181,6 @@ static void handleBlePacket(const String &raw) {
     }
   }
 
-  // Pipe / colon / CSV alert fallbacks
   if (line.startsWith("notif") || line.startsWith("alert") || line.startsWith("msg")) {
     int sep = line.indexOf(':');
     if (sep < 0) sep = line.indexOf('|');
@@ -179,6 +199,12 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     (void)server;
     (void)connInfo;
     bleConnected = true;
+    rxCount = 0;
+    rxBuffer = "";
+    lastRxText = "NONE";
+    lastRxHex = "";
+    lastTxSent = "NONE";
+    probeActive = false;
     Serial.println("BLE CONNECTED");
   }
   void onDisconnect(NimBLEServer *server, NimBLEConnInfo &connInfo, int reason) override {
@@ -186,6 +212,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     (void)connInfo;
     (void)reason;
     bleConnected = false;
+    probeActive = false;
     Serial.println("BLE DISCONNECTED");
   }
 };
@@ -197,7 +224,8 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
     if (val.size() == 0) return;
 
     rxCount++;
-    lastRxHex = bytesToHex(val.data(), val.size());
+    lastRxHex  = bytesToHex(val.data(), val.size());
+    lastRxText = bytesToAsciiPreview(val.data(), val.size());
     Serial.printf("BLE HEX #%lu (%u): %s\n", (unsigned long)rxCount, (unsigned)val.size(), lastRxHex.c_str());
 
     String chunk(reinterpret_cast<const char *>(val.data()), val.size());
@@ -241,7 +269,7 @@ static void setupBle() {
   );
   pRxCharacteristic->setCallbacks(new RxCallbacks());
 
-  pService->start();
+  pServer->start();
 
   NimBLEAdvertisementData advData;
   advData.setName("CircuitMess Orion Watch");
@@ -290,10 +318,10 @@ static void drawPage() {
   } else if (screenIdx == 1) {
     gfx->setTextSize(1);
     gfx->setTextColor(PIP_GREEN, PIP_BG);
-    gfx->setCursor(8, 28);
-    gfx->printf("BLE : %s", bleConnected ? "LINKED" : "PAIRING");
-    gfx->setCursor(8, 42);
+    gfx->setCursor(8, 26);
     gfx->printf("RX# : %lu", (unsigned long)rxCount);
+    gfx->setCursor(8, 40);
+    gfx->printf("TX  : %s", lastTxSent.substring(0, 12).c_str());
     gfx->setCursor(8, 56);
     gfx->printf("TXT : %s", lastRxText.substring(0, 12).c_str());
     gfx->setCursor(8, 72);
@@ -346,6 +374,12 @@ void setup() {
 
 void loop() {
   uint32_t now = millis();
+
+  if (bleConnected && probeActive && probeIdx < PROBE_COUNT && (now - lastProbeMs >= 1500)) {
+    sendBleTx(PROBE_REPLIES[probeIdx]);
+    probeIdx++;
+    lastProbeMs = now;
+  }
 
   if (!bleConnected && oldBleConnected) {
     delay(300);
