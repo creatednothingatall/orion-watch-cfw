@@ -4,22 +4,17 @@ static constexpr int BL_PIN = 36;
 
 void setup() {
   Serial.begin(115200);
-  delay(800);
+  delay(1000);
 
   pinMode(BL_PIN, OUTPUT);
   digitalWrite(BL_PIN, HIGH);
 
-  Serial.println("ALIVE: setup() reached, NO TFT_eSPI");
+  Serial.println("OK: Orion base booted");
 }
 
 void loop() {
-  static uint32_t tick = 0;
-  static bool blState = true;
-
+  static uint32_t sec = 0;
   delay(1000);
-  tick++;
-  blState = !blState;
-  digitalWrite(BL_PIN, blState ? HIGH : LOW);
-
-  Serial.printf("TICK %lu | IO36=%d\n", static_cast<unsigned long>(tick), blState ? 1 : 0);
+  sec++;
+  Serial.printf("UP %lu s\n", static_cast<unsigned long>(sec));
 }
