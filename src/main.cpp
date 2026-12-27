@@ -483,42 +483,37 @@ static void updateClocks(uint32_t now) {
 
 // ---------- watch face ----------
 static void drawWatch(struct tm *t, float vbat) {
+  static int lastMin = -1, lastPct = -1;
+  static bool lastBle = false, lastSync = false;
   bool full = uiDirty || cachedMode != M_WATCH;
-  if (!full && t->tm_sec == cachedSec && fabsf(vbat - cachedVolts) < 0.05f) return;
-  if (full) {
-    frame("DIONOS");
-    // minute tick ring
-    for (int i = 0; i < 60; i++) {
-      float a = i * 0.10472f - 1.5708f;
-      int r1 = (i % 5 == 0) ? 27 : 30;
-      gfx->drawLine(64 + cosf(a) * r1, 52 + sinf(a) * r1,
-                    64 + cosf(a) * 32, 52 + sinf(a) * 32,
-                    i % 5 == 0 ? MID : DIM);
-    }
-  }
-  // seconds sweep dot on the ring
-  float a = t->tm_sec * 0.10472f - 1.5708f;
-  gfx->fillCircle(64, 52, 25, BG);
-  gfx->fillCircle(64 + cosf(a) * 29, 52 + sinf(a) * 29, 2, AMBER);
+  int pct = battPct(vbat);
+  bool timeCh = full || t->tm_min != lastMin;
+  bool battCh = full || pct != lastPct;
+  bool footCh = full || bleConn != lastBle || timeSynced != lastSync;
+  if (!timeCh && !battCh && !footCh) return;
+  if (full) frame("DIONOS");
   char buf[24];
-  snprintf(buf, sizeof(buf), "%02d:%02d", t->tm_hour, t->tm_min);
-  centre(40, 3, BRIGHT, buf);
-  snprintf(buf, sizeof(buf), ":%02d", t->tm_sec);
-  centre(66, 1, MID, buf);
-  static const char *DAYS[] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
-  snprintf(buf, sizeof(buf), "%s %02d/%02d/%04d", DAYS[t->tm_wday % 7],
-           t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
-  gfx->fillRect(8, 82, 112, 11, BG);
-  centre(84, 1, AMBER, buf);
-  batteryHud(98, vbat);
-  bool charging = digitalRead(CHRG_IN) == LOW;
-  bool usb = digitalRead(USB_DETECT) == HIGH;
-  snprintf(buf, sizeof(buf), "%s %s%s%s", timeSynced ? (rtcOk ? "RTC" : "NTP") : "LOC",
-           bleConn ? "LINK" : "SCAN", charging ? " CHG" : usb ? " USB" : "",
-           (timerRun || alarmOn) ? " *" : "");
-  gfx->fillRect(6, 116, 116, 10, BG);
-  centre(117, 1, MID, buf);
-  cachedMode = M_WATCH; cachedSec = t->tm_sec; cachedVolts = vbat; uiDirty = false;
+  if (timeCh) {
+    gfx->fillRect(8, 25, 112, 29, BG);
+    snprintf(buf, sizeof(buf), "%02d:%02d", t->tm_hour, t->tm_min);
+    centre(28, 3, BRIGHT, buf);
+    static const char *DAYS[] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
+    snprintf(buf, sizeof(buf), "%s %02d/%02d/%04d", DAYS[t->tm_wday % 7],
+             t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
+    gfx->fillRect(8, 57, 112, 12, BG);
+    centre(59, 1, MID, buf);
+    lastMin = t->tm_min;
+  }
+  if (battCh) { batteryHud(75, vbat); lastPct = pct; }
+  if (footCh) {
+    snprintf(buf, sizeof(buf), "%s %s%s CLK:MENU",
+             timeSynced ? (rtcOk ? "RTC" : "NTP") : "LOC",
+             bleConn ? "LINK" : "SCAN", (timerRun || alarmOn) ? "*" : "");
+    gfx->fillRect(6, 109, 116, 12, BG);
+    centre(111, 1, MID, buf);
+    lastBle = bleConn; lastSync = timeSynced;
+  }
+  cachedMode = M_WATCH; cachedVolts = vbat; uiDirty = false;
 }
 
 // ---------- render ----------
@@ -581,8 +576,8 @@ static void render(uint32_t now) {
       centre(109, 1, MID, mode == M_TIMER ? "BACK:RESET/EXIT" : "BACK:CLOCKS");
       lastBig = lastSub = "";
     }
-    if (String(big) != lastBig) { centre(42, 2, BRIGHT, big); lastBig = big; }
-    if (String(sub) != lastSub) {
+    if (big != lastBig) { centre(42, 2, BRIGHT, big); lastBig = big; }
+    if (sub != lastSub) {
       gfx->fillRect(8, 72, 112, 30, BG);
       centre(74, 1, AMBER, sub);
       centre(94, 1, MID, mode == M_TIMER ? (timerRun ? "CLK:PAUSE" : "L/R:MIN CLK:GO")
@@ -770,7 +765,8 @@ static void startWifiPick() {
 // ---------- setup / loop ----------
 void setup() {
   pinMode(VIBRO, OUTPUT); digitalWrite(VIBRO, LOW);
-  // LED/RGB pins left untouched until display is proven (GPIO45 is a strapping pin)
+  for (int p : LED_PINS) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  for (int p : RGB_PINS) { pinMode(p, OUTPUT); digitalWrite(p, HIGH); }
   for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) pinMode(p, INPUT_PULLDOWN);
   pinMode(CHRG_IN, INPUT_PULLUP);
   pinMode(USB_DETECT, INPUT_PULLDOWN);
@@ -794,13 +790,14 @@ void setup() {
   gfx->drawRect(11, 74, 106, 12, MID);
   for (int i = 0; i <= 100; i++) {
     gfx->fillRect(12, 75, 104 * i / 100, 10, BRIGHT);
+    setLeds(i / 25);
     if (i % 5 == 0) {
       char b[16]; snprintf(b, sizeof(b), "BOOT %d%%", i);
       gfx->fillRect(10, 94, 108, 12, BG); centre(94, 1, MID, b);
     }
     delay(60);
   }
-  pulseVibro(50); delay(940);
+  setLeds(0); pulseVibro(50); delay(940);
 
   setupBle();
   if (autoNtp && savedSsid.length()) syncNtp(true);
