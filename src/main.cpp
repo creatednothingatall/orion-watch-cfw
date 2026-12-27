@@ -63,10 +63,14 @@ static void parseCompileTime() {
   baseSS = (t[6] - '0') * 10 + (t[7] - '0');
 }
 
+static void initBacklightPwm() {
+  ledcAttach(TFT_BL_PIN, 1000, 8);
+  ledcWrite(TFT_BL_PIN, 255); // Active-low: 255 = OFF
+}
+
 static void setBacklightPwm(uint8_t dutyActiveLow) {
   // Active-low: 255 = OFF, 200 = dim, 120 = medium, 0 = full
-  pinMode(TFT_BL_PIN, OUTPUT);
-  analogWrite(TFT_BL_PIN, dutyActiveLow);
+  ledcWrite(TFT_BL_PIN, dutyActiveLow);
 }
 
 static void rebootWatch() {
@@ -235,7 +239,6 @@ static void drawPowerMenu() {
 }
 
 void setup() {
-  // Lower CPU clock to reduce peak current draw on battery
   setCpuFrequencyMhz(160);
   lastResetReason = esp_reset_reason();
   parseCompileTime();
@@ -244,8 +247,7 @@ void setup() {
   delay(350);
   Serial.printf("DIONOS boot rst=%s\n", resetReasonShort(lastResetReason));
 
-  // Keep backlight off during display init
-  setBacklightPwm(255);
+  initBacklightPwm();
 
   pinMode(SIDE_BTN_PIN, INPUT_PULLUP);
   pinMode(JOG_LEFT_PIN, INPUT_PULLUP);
@@ -269,7 +271,6 @@ void setup() {
   bootStartMs = millis();
   drawBootScreen(0, true);
 
-  // Soft ramp backlight up to ~25% brightness (active-low: 190) to avoid inrush trip
   setBacklightPwm(235);
   delay(40);
   setBacklightPwm(215);
@@ -281,10 +282,4 @@ void loop() {
   uint32_t now = millis();
 
   static bool prevJogPush = HIGH;
-  bool curJogPush = digitalRead(JOG_PUSH_PIN);
-  bool jogPressed = (prevJogPush == HIGH && curJogPush == LOW);
-  prevJogPush = curJogPush;
-
-  if (uiState == STATE_BOOT) {
-    uint32_t elapsed = now - bootStartMs;
-    
+  bool curJogPush = digitalRead(JOG_PUSH_
