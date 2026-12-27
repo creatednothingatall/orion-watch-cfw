@@ -38,7 +38,7 @@ static bool oldBleConnected = false;
 static bool timeSynced = false;
 
 static String rxBuffer = "";
-static String lastRxHex = "";
+static String lastRxText = "NONE";
 static String lastNotifTitle = "NO ALERTS";
 static String lastNotifBody  = "";
 static uint32_t notifAlertUntil = 0;
@@ -57,15 +57,11 @@ static float readBatteryVolts() {
   return (analogReadMilliVolts(BAT_ADC_PIN) / 1000.0f) * 2.0f;
 }
 
-static String bytesToHex(const uint8_t *data, size_t len) {
-  static const char *hex = "0123456789ABCDEF";
-  String out;
-  out.reserve(len * 2);
-  for (size_t i = 0; i < len; i++) {
-    out += hex[(data[i] >> 4) & 0x0F];
-    out += hex[data[i] & 0x0F];
-  }
-  return out;
+static void sendBleTx(const char *msg) {
+  if (!bleConnected || pTxCharacteristic == nullptr) return;
+  pTxCharacteristic->setValue(reinterpret_cast<const uint8_t *>(msg), strlen(msg));
+  pTxCharacteristic->notify();
+  Serial.printf("BLE TX: %s\n", msg);
 }
 
 static String extractJsonField(const String &json, const char *key) {
@@ -93,8 +89,20 @@ static void handleBlePacket(const String &raw) {
   line.trim();
   if (line.length() == 0) return;
 
-  Serial.printf("BLE RX: %s\n", line.c_str());
+  lastRxText = line;
+  Serial.printf("BLE CMD: %s\n", line.c_str());
 
+  // CircuitMess Connect handshake discovered from 68656C6C6F3B ("hello;")
+  if (line.equalsIgnoreCase("hello")) {
+    sendBleTx("hello;");
+    return;
+  }
+  if (line.startsWith("ver") || line.indexOf("version") >= 0) {
+    sendBleTx("ver:1.0.0;");
+    return;
+  }
+
+  // Gadgetbridge / Bangle-style setTime(<epoch>)
   int tIdx = line.indexOf("setTime(");
   if (tIdx >= 0) {
     int endIdx = line.indexOf(")", tIdx);
@@ -104,6 +112,7 @@ static void handleBlePacket(const String &raw) {
     }
   }
 
+  // Raw 10-digit Unix timestamp fallback
   bool allDigits = line.length() >= 10 && line.length() <= 13;
   for (size_t i = 0; allDigits && i < line.length(); i++) {
     if (!isDigit(line[i])) allDigits = false;
@@ -114,6 +123,7 @@ static void handleBlePacket(const String &raw) {
     applyEpochTime((time_t)v);
   }
 
+  // JSON notification payload (still works with nRF Connect tests)
   if (line.indexOf("notify") >= 0 || line.indexOf("\"title\"") >= 0 || line.indexOf("\"body\"") >= 0) {
     String title = extractJsonField(line, "title");
     String body  = extractJsonField(line, "body");
@@ -151,15 +161,17 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
     NimBLEAttValue val = pCharacteristic->getValue();
     if (val.size() == 0) return;
 
-    lastRxHex = bytesToHex(val.data(), val.size());
-    Serial.printf("BLE HEX (%u): %s\n", (unsigned)val.size(), lastRxHex.c_str());
-
     String chunk(reinterpret_cast<const char *>(val.data()), val.size());
-    handleBlePacket(chunk);
+    Serial.printf("BLE CHUNK (%u): %s\n", (unsigned)chunk.length(), chunk.c_str());
+
+    // Keep immediate raw preview on screen even if no delimiter arrives
+    if (chunk.indexOf("notify") >= 0 || chunk.indexOf("setTime(") >= 0) {
+      handleBlePacket(chunk);
+    }
 
     for (size_t i = 0; i < chunk.length(); i++) {
       char c = chunk[i];
-      if (c == '\n' || c == '\r') {
+      if (c == ';' || c == '\n' || c == '\r') {
         if (rxBuffer.length() > 0) {
           handleBlePacket(rxBuffer);
           rxBuffer = "";
@@ -245,7 +257,9 @@ static void drawPage() {
     gfx->setCursor(8, 48);
     gfx->printf("HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
     gfx->setCursor(8, 64);
-    gfx->printf("HEX : %s", lastRxHex.length() ? lastRxHex.substring(0, 12).c_str() : "NONE");
+    gfx->print("RX  : ");
+    gfx->setCursor(8, 78);
+    gfx->print(lastRxText.substring(0, 18));
   } else {
     gfx->setTextSize(1);
     gfx->setTextColor(PIP_AMBER, PIP_BG);
@@ -300,19 +314,4 @@ void loop() {
     NimBLEDevice::startAdvertising();
     oldBleConnected = false;
   }
-  if (bleConnected && !oldBleConnected) {
-    oldBleConnected = true;
-  }
-
-  if ((int32_t)(now - notifAlertUntil) >= 0 && (now - lastPageMs >= 8000)) {
-    screenIdx = (screenIdx + 1) % 3;
-    chromeDirty = true;
-    lastPageMs = now;
-    drawPage();
-  } else if (now - lastDrawMs >= 1000) {
-    drawPage();
-    lastDrawMs = now;
-  }
-
-  delay(25);
-}
+  if
