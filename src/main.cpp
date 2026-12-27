@@ -58,7 +58,7 @@ static Mode mode = M_WATCH, cachedMode = (Mode)-1;
 static bool uiDirty = true, screenSleeping = false, gfxReady = false;
 static uint32_t lastActivity = 0, lastTick = 0, vibroOffAt = 0;
 
-static const char *MENU[] = {"STAT FACE","CLOCKS","PHONE","APPS","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","FIND PHONE","OPTIONS"};
+static const char *MENU[] = {"STAT FACE","CLOCKS","MUSIC","APPS","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","FIND PHONE","OPTIONS"};
 static const char *CLOCKS[] = {"TIMER","STOPWATCH","ALARM"};
 static const char *APPS[] = {"CALCULATOR","SUBNET CALC","HEX CONV","FLASHLIGHT","QR WIFI","POMODORO","AGENDA","CAMERA","BATTERY GRAPH","TOTP","PASS GEN","DICE","METRONOME","MORSE","MOON/SUN","NAVIGATION"};
 static int appCur = 0;
@@ -139,7 +139,8 @@ static int cachedSec = -1;
 static float cachedVolts = -1;
 static float battCal = 2.0f;
 static String wxCond = "", wxLoc = "", musTrack = "", musArtist = "";
-static int wxTempC = 999, wxHum = -1;
+static int wxTempC = 999, wxHum = -1, wxRain = -1;
+static uint32_t wxAt = 0;
 static bool musPlaying = false;
 static volatile int deauthCount = 0;
 static int wardriveTotal = 0;
@@ -263,16 +264,28 @@ static void drawList(const char *title, const char *const *items, int n,
   else if (cursor != cachedCursor) { if (cachedCursor >= 0) row(cachedCursor); row(cursor); }
   cachedCursor = cursor; cachedMode = mode; uiDirty = false;
 }
-static void batteryHud(int y, float v) {
-  int pct = battPct(v), segs = pct ? max(1, (pct + 19) / 20) : 0;
-  gfx->fillRect(8, y - 4, 112, 28, BG);
-  gfx->drawRect(14, y - 2, 96, 11, MID);
-  gfx->fillRect(111, y + 1, 3, 5, MID);
-  for (int i = 0; i < 5; i++)
-    gfx->fillRect(16 + i * 19, y, 14, 7,
-                  i < segs ? (pct <= 20 ? WARN : pct <= 40 ? AMBER : BRIGHT) : DIM);
-  char b[24]; snprintf(b, sizeof(b), "BAT %d%%  %.2fV", pct, v);
-  centre(y + 14, 1, pct <= 20 ? WARN : AMBER, b);
+static void rainHud(int y, float v) {
+  gfx->fillRect(8, y - 4, 112, 30, BG);
+  bool stale = wxAt && millis() - wxAt > 35UL * 60000UL;
+  uint16_t cloud = wxRain < 0 ? DIM : MID;
+  uint16_t drop = wxRain < 0 ? DIM : stale ? MID : BRIGHT;
+  // little cloud
+  gfx->fillCircle(30, y + 5, 7, cloud);
+  gfx->fillCircle(40, y + 2, 9, cloud);
+  gfx->fillCircle(50, y + 5, 7, cloud);
+  gfx->fillRect(23, y + 5, 34, 7, cloud);
+  // rain drops
+  for (int i = 0; i < 4; i++)
+    gfx->drawLine(27 + i * 9, y + 15, 24 + i * 9, y + 21, drop);
+  char b[24];
+  if (wxRain >= 0) snprintf(b, sizeof(b), "%d%%%s", wxRain, stale ? "?" : "");
+  else snprintf(b, sizeof(b), "--%%");
+  gfx->setTextSize(2); gfx->setTextColor(wxRain >= 40 ? AMBER : BRIGHT, BG);
+  gfx->setCursor(64, y); gfx->print(b);
+  int pct = battPct(v);
+  snprintf(b, sizeof(b), "BAT %d%%", pct);
+  gfx->setTextSize(1); gfx->setTextColor(pct <= 20 ? WARN : MID, BG);
+  gfx->setCursor(64, y + 17); gfx->print(b);
 }
 
 // ---------- RTC / time ----------
@@ -1085,6 +1098,8 @@ static void handleBle(const String &raw) {
     float tk = jsonNum(line, "temp", 0);
     wxTempC = tk > 100 ? (int)lroundf(tk - 273.15f) : (int)lroundf(tk);
     wxHum = (int)jsonNum(line, "hum", -1);
+    wxRain = constrain((int)lroundf(jsonNum(line, "rain", -1)), -1, 100);
+    wxAt = millis();
     wxCond = jsonField(line, "txt"); wxLoc = jsonField(line, "loc");
     uiDirty = true; return;
   }
@@ -1244,7 +1259,7 @@ static void drawWatch(struct tm *t, float vbat) {
     centre(59, 1, MID, buf);
     lastMin = t->tm_min;
   }
-  if (battCh) { batteryHud(75, vbat); lastPct = pct; }
+  if (battCh || timeCh) { rainHud(75, vbat); lastPct = pct; }
   if (footCh) {
     if (wxTempC != 999)
       snprintf(buf, sizeof(buf), "%s %dC %s", bleConn ? "LINK" : "SCAN",
@@ -1725,20 +1740,14 @@ static void render(uint32_t now) {
       break;
     }
     case M_PHONE:
-      frame("PHONE");
-      if (wxTempC != 999) {
-        snprintf(b, sizeof(b), "%dC %s", wxTempC, wxCond.c_str());
-        centre(26, 1, AMBER, String(b).substring(0, 20));
-        centre(38, 1, MID, (wxLoc + (wxHum >= 0 ? " HUM " + String(wxHum) + "%" : "")).substring(0, 20));
-      } else centre(30, 1, MID, "NO WEATHER YET");
-      { float v = battVolts();
-        snprintf(b, sizeof(b), "%s BAT %d%%", bleConn ? "LINK" : "NO LINK", battPct(v));
-        centre(54, 1, BRIGHT, b); }
-      centre(72, 1, musPlaying ? BRIGHT : MID,
+      frame("MUSIC");
+      centre(34, 1, bleConn ? MID : WARN, bleConn ? "LINK" : "NO LINK");
+      centre(58, 1, musPlaying ? BRIGHT : MID,
              (musTrack.length() ? musTrack : String("NO MUSIC")).substring(0, 20));
-      centre(84, 1, MID, musArtist.substring(0, 20));
-      centre(102, 1, AMBER, musPlaying ? "PLAYING" : "PAUSED");
-      centre(114, 1, MID, "CLK:PLAY L/R:TRK");
+      centre(70, 1, MID, musArtist.substring(0, 20));
+      centre(90, 1, AMBER, musPlaying ? "PLAYING" : "PAUSED");
+      centre(106, 1, MID, "CLK:PLAY L/R:TRK");
+      centre(116, 1, MID, "HOLD L/R:VOLUME");
       break;
     case M_WIFI_DETAIL:
       frame("WIFI DETAIL");
