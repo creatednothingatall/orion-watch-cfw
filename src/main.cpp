@@ -92,7 +92,6 @@ static void handleBlePacket(const String &raw) {
   lastRxText = line;
   Serial.printf("BLE CMD: %s\n", line.c_str());
 
-  // CircuitMess Connect handshake discovered from 68656C6C6F3B ("hello;")
   if (line.equalsIgnoreCase("hello")) {
     sendBleTx("hello;");
     return;
@@ -102,7 +101,6 @@ static void handleBlePacket(const String &raw) {
     return;
   }
 
-  // Gadgetbridge / Bangle-style setTime(<epoch>)
   int tIdx = line.indexOf("setTime(");
   if (tIdx >= 0) {
     int endIdx = line.indexOf(")", tIdx);
@@ -112,7 +110,6 @@ static void handleBlePacket(const String &raw) {
     }
   }
 
-  // Raw 10-digit Unix timestamp fallback
   bool allDigits = line.length() >= 10 && line.length() <= 13;
   for (size_t i = 0; allDigits && i < line.length(); i++) {
     if (!isDigit(line[i])) allDigits = false;
@@ -123,7 +120,6 @@ static void handleBlePacket(const String &raw) {
     applyEpochTime((time_t)v);
   }
 
-  // JSON notification payload (still works with nRF Connect tests)
   if (line.indexOf("notify") >= 0 || line.indexOf("\"title\"") >= 0 || line.indexOf("\"body\"") >= 0) {
     String title = extractJsonField(line, "title");
     String body  = extractJsonField(line, "body");
@@ -164,7 +160,6 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
     String chunk(reinterpret_cast<const char *>(val.data()), val.size());
     Serial.printf("BLE CHUNK (%u): %s\n", (unsigned)chunk.length(), chunk.c_str());
 
-    // Keep immediate raw preview on screen even if no delimiter arrives
     if (chunk.indexOf("notify") >= 0 || chunk.indexOf("setTime(") >= 0) {
       handleBlePacket(chunk);
     }
@@ -203,7 +198,7 @@ static void setupBle() {
   );
   pRxCharacteristic->setCallbacks(new RxCallbacks());
 
-  pService->start();
+  pServer->start();
 
   NimBLEAdvertisementData advData;
   advData.setName("CircuitMess Orion Watch");
@@ -314,4 +309,19 @@ void loop() {
     NimBLEDevice::startAdvertising();
     oldBleConnected = false;
   }
-  if
+  if (bleConnected && !oldBleConnected) {
+    oldBleConnected = true;
+  }
+
+  if ((int32_t)(now - notifAlertUntil) >= 0 && (now - lastPageMs >= 8000)) {
+    screenIdx = (screenIdx + 1) % 3;
+    chromeDirty = true;
+    lastPageMs = now;
+    drawPage();
+  } else if (now - lastDrawMs >= 1000) {
+    drawPage();
+    lastDrawMs = now;
+  }
+
+  delay(25);
+}
