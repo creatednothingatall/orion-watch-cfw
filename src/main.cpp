@@ -879,7 +879,7 @@ static void runMdns() {
     for (int i = 0; i < n && (int)scans.size() < 15; i++) {
       String nm = MDNS.hostname(i);
       scans.push_back({nm.substring(0, 12),
-                       nm + " " + sv[0] + " " + MDNS.IP(i).toString(),
+                       nm + " " + sv[0] + " " + MDNS.address(i).toString(),
                        0, MDNS.port(i), "", 0});
     }
   }
