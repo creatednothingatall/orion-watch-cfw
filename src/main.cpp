@@ -11,18 +11,12 @@ Arduino_DataBus *bus = new Arduino_ESP32SPI(
   GFX_NOT_DEFINED /* MISO */
 );
 
-// Test 1: GC9107 (common on 128x128 square panels)
-Arduino_GFX *gfx = new Arduino_GC9107(
+Arduino_GFX *gfx = new Arduino_NV3023(
   bus,
   17 /* RST */,
   0 /* rotation */,
   true /* IPS */
 );
-
-// Test 2 (if GC9107 stays white, comment out Test 1 and uncomment below):
-// Arduino_GFX *gfx = new Arduino_NV3023(
-//   bus, 17 /* RST */, 0 /* rotation */, true /* IPS */
-// );
 
 void setup() {
   Serial.begin(115200);
@@ -32,7 +26,7 @@ void setup() {
   digitalWrite(BL_PIN, LOW); // Active-low backlight ON
 
   if (!gfx->begin()) {
-    Serial.println("GFX: begin() failed");
+    Serial.println("NV3023: begin() failed");
   }
 
   gfx->fillScreen(0xF800); // Red
@@ -40,7 +34,7 @@ void setup() {
   gfx->fillRect(0, 64, 128, 32, 0x001F); // Blue band
   gfx->fillRect(0, 96, 128, 32, 0x0000); // Black band
   gfx->drawRect(0, 0, 128, 128, 0xFFFF); // White border
-  Serial.println("GC9107: DONE");
+  Serial.println("NV3023: DONE");
 }
 
 void loop() {
