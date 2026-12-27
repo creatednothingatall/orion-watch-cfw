@@ -21,7 +21,7 @@ Arduino_DataBus *bus = new Arduino_ESP32SPI(
 Arduino_GFX *gfx = new Arduino_ST7735(
   bus,
   TFT_RST_PIN,
-  1 /* rotation: upright */,
+  1 /* rotation: 1 to fix upside-down */,
   true /* IPS */,
   128 /* width */,
   128 /* height */
@@ -36,28 +36,27 @@ void powerOffWatch() {
   digitalWrite(POWEROFF_PIN, HIGH);
   delay(200);
 
-  // Fallback if USB/VBUS holds the rail up: sleep until IO13 is pressed again
   esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(SIDE_BTN_PIN), 0);
   esp_deep_sleep_start();
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(800);
+  delay(400);
 
-  pinMode(SIDE_BTN_PIN, INPUT_PULLUP);
+  // Keep POWEROFF high-impedance until explicitly shutting down
   pinMode(POWEROFF_PIN, INPUT);
-  pinMode(TFT_BL_PIN, OUTPUT);
-  digitalWrite(TFT_BL_PIN, LOW); // Active-low backlight ON
+  pinMode(SIDE_BTN_PIN, INPUT_PULLUP);
 
+  // Stagger LCD reset before turning backlight on to curb initial current spike
   pinMode(TFT_RST_PIN, OUTPUT);
   digitalWrite(TFT_RST_PIN, LOW);
   delay(50);
   digitalWrite(TFT_RST_PIN, HIGH);
   delay(150);
 
-  bool busOk = bus->begin();
-  bool gfxOk = gfx->begin();
+  bool busOk = bus->begin(16000000);
+  bool gfxOk = gfx->begin(16000000);
   Serial.printf("bus=%d gfx=%d\n", busOk, gfxOk);
 
   gfx->invertDisplay(true);
@@ -69,6 +68,10 @@ void setup() {
   gfx->setCursor(8, 56);
   gfx->setTextSize(2);
   gfx->println("ORION OK");
+
+  delay(150);
+  pinMode(TFT_BL_PIN, OUTPUT);
+  digitalWrite(TFT_BL_PIN, LOW); // Active-low backlight ON after draw
 }
 
 void loop() {
