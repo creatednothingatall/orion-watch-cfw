@@ -18,7 +18,6 @@ Arduino_DataBus *bus = new Arduino_ESP32SPI(
   GFX_NOT_DEFINED /* MISO */
 );
 
-// Explicit zero offsets help prevent stale GRAM window wrap
 Arduino_GFX *gfx = new Arduino_ST7735(
   bus,
   TFT_RST_PIN,
@@ -49,7 +48,6 @@ void setup() {
   pinMode(POWEROFF_PIN, INPUT);
   pinMode(SIDE_BTN_PIN, INPUT_PULLUP);
 
-  // Hold backlight OFF during reset & GRAM clear so dips don't flash white
   pinMode(TFT_BL_PIN, OUTPUT);
   digitalWrite(TFT_BL_PIN, HIGH);
 
@@ -63,10 +61,10 @@ void setup() {
   bool gfxOk = gfx->begin(12000000);
   Serial.printf("bus=%d gfx=%d\n", busOk, gfxOk);
 
-  // Reset vertical scroll pointer (0x37 = VSCSAD -> 0x0000) if supported by bus
-  uint8_t scrollZero[2] = {0x00, 0x00};
+  // Reset vertical scroll pointer (0x37 = VSCSAD -> 0x0000)
   bus->sendCommand(0x37);
-  bus->sendData(scrollZero, sizeof(scrollZero));
+  bus->sendData(0x00);
+  bus->sendData(0x00);
 
   gfx->invertDisplay(true);
   gfx->fillScreen(0x0000);
