@@ -390,7 +390,7 @@ static String jsonField(const String &j, const char *key) {
   String out;
   for (int i = s + 1; i < (int)j.length(); i++) {
     char c = j[i];
-    if (c == '\' && i + 1 < (int)j.length()) { out += j[++i]; continue; }
+    if (c == 92 && i + 1 < (int)j.length()) { out += j[++i]; continue; }
     if (c == '"') break;
     out += c;
   }
