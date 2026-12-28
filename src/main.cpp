@@ -11,6 +11,7 @@
 #include <esp_sntp.h>
 #include <esp_wifi.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
 #include <lwip/etharp.h>
 #include <lwip/netif.h>
 #include <qrcode.h>
@@ -48,7 +49,9 @@ static constexpr uint16_t BG = 0x0000, BRIGHT = 0x07E0, MID = 0x0540;
 static constexpr uint16_t DIM = 0x0200, AMBER = 0xFD20, WARN = 0xF800;
 
 static Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, GFX_NOT_DEFINED, TFT_SCK, TFT_MOSI, GFX_NOT_DEFINED);
-static Arduino_GFX *gfx = new Arduino_ST7735(bus, TFT_RST, 1, true, 128, 128, 0, 32, 0, 32);
+static Arduino_GFX *tft = new Arduino_ST7735(bus, TFT_RST, 1, true, 128, 128, 0, 32, 0, 32);
+static Arduino_Canvas *canvas = new Arduino_Canvas(128, 128, tft);
+static Arduino_GFX *gfx = canvas;  // double-buffered: draw to RAM, flush once, no flicker
 static Preferences prefs;
 
 enum Mode { M_WATCH, M_MENU, M_TIME, M_WIFI_PICK, M_WIFI_PASS, M_SYS,
@@ -211,11 +214,11 @@ static void setRgb(bool r, bool g, bool b) {  // active-LOW
 static const int BL_DUTY[] = {205, 150, 80, 0};  // active-low, 0 = full bright
 static void backlight(bool on) {
   if (on) {
-    if (gfxReady) gfx->displayOn();
+    if (gfxReady) tft->displayOn();
     ledcWrite(TFT_BL, BL_DUTY[brightIdx]);
   } else {
     ledcWrite(TFT_BL, 255);
-    if (gfxReady) gfx->displayOff();  // blank panel too, not just backlight
+    if (gfxReady) tft->displayOff();  // blank panel too, not just backlight
   }
   screenSleeping = !on;
 }
@@ -224,6 +227,8 @@ static bool wakeTouch(uint32_t now) {
   if (!screenSleeping) return false;
   backlight(true); uiDirty = true; return true;
 }
+
+static void flushGfx() { if (gfxReady) canvas->flush(); }
 
 // ---------- drawing ----------
 static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
@@ -486,7 +491,7 @@ static void IRAM_ATTR deauthCb(void *buf, wifi_promiscuous_pkt_type_t type) {
 static void runDeauthWatch() {
   vibroStop();
   scans.clear(); deauthCount = 0; rfStatus = "LISTENING 9S...";
-  frame("DEAUTH WATCH"); centre(56, 1, AMBER, "LISTENING...");
+  frame("DEAUTH WATCH"); centre(56, 1, AMBER, "LISTENING..."); flushGfx();
   centre(72, 1, MID, "CH 1 / 6 / 11");
   if (bleInit) NimBLEDevice::getAdvertising()->stop();
   WiFi.mode(WIFI_STA); WiFi.disconnect();
@@ -546,7 +551,7 @@ static void sniffChannels(void (*cb)(void *, wifi_promiscuous_pkt_type_t), int s
 static void runHandshake() {
   vibroStop();
   scans.clear(); eapolCount = 0;
-  frame("HANDSHAKE"); centre(50, 1, AMBER, "LISTENING 12S...");
+  frame("HANDSHAKE"); centre(50, 1, AMBER, "LISTENING 12S..."); flushGfx();
   centre(66, 1, MID, "JOIN A DEVICE TO");
   centre(78, 1, MID, "YOUR WIFI NOW");
   sniffChannels(&eapolCb, 4);
@@ -572,7 +577,7 @@ static void runProbeSniff() {
   vibroStop();
   scans.clear(); probeFound = 0;
   memset(probeNames, 0, sizeof(probeNames));
-  frame("PROBE SNIFF"); centre(56, 1, AMBER, "LISTENING 9S...");
+  frame("PROBE SNIFF"); centre(56, 1, AMBER, "LISTENING 9S..."); flushGfx();
   sniffChannels(&probeCb, 3);
   for (int i = 0; i < probeFound; i++)
     scans.push_back({String(probeNames[i]).substring(0, 12), probeNames[i], 0, 0, "", 0});
@@ -683,7 +688,7 @@ static void runGattPick() {
 static void runGattBrowse(const String &addr) {
   vibroStop();
   gattAddr = addr;
-  frame("GATT EXPLORE"); centre(56, 1, AMBER, "CONNECTING...");
+  frame("GATT EXPLORE"); centre(56, 1, AMBER, "CONNECTING..."); flushGfx();
   NimBLEClient *cl = NimBLEDevice::createClient();
   if (!cl->connect(NimBLEAddress(addr.c_str(), BLE_ADDR_PUBLIC)) &&
       !cl->connect(NimBLEAddress(addr.c_str(), BLE_ADDR_RANDOM))) {
@@ -714,7 +719,7 @@ static void runGattRead() {
   vibroStop();
   if (scans.empty() || rfListCur >= (int)scans.size()) return;
   Scan e = scans[rfListCur];
-  frame("GATT READ"); centre(56, 1, AMBER, "READING...");
+  frame("GATT READ"); centre(56, 1, AMBER, "READING..."); flushGfx();
   NimBLEClient *cl = NimBLEDevice::createClient();
   String val = "CONNECT FAILED";
   if (cl->connect(NimBLEAddress(gattAddr.c_str(), BLE_ADDR_PUBLIC)) ||
@@ -794,7 +799,7 @@ static void runDnsPick() {
 static void runDnsLookup() {
   if (scans.empty()) { runDnsPick(); return; }
   String host = scans[rfListCur].full;
-  frame("DNS LOOKUP"); centre(56, 1, AMBER, "JOINING WIFI...");
+  frame("DNS LOOKUP"); centre(56, 1, AMBER, "JOINING WIFI..."); flushGfx();
   if (!joinWifi()) { rfStatus = "WIFI FAIL"; uiDirty = true; return; }
   IPAddress ip;
   bool ok = WiFi.hostByName(host.c_str(), ip);
@@ -926,7 +931,7 @@ static void runIbeacon() {
 static void IRAM_ATTR chanCb(void *, wifi_promiscuous_pkt_type_t) { chanFrames++; }
 static void runChanBusy() {
   scans.clear(); memset(chanCount, 0, sizeof(chanCount));
-  frame("CHAN BUSY"); centre(56, 1, AMBER, "MEASURING 9S...");
+  frame("CHAN BUSY"); centre(56, 1, AMBER, "MEASURING 9S..."); flushGfx();
   if (bleInit) NimBLEDevice::getAdvertising()->stop();
   WiFi.mode(WIFI_STA); WiFi.disconnect();
   esp_wifi_set_promiscuous(true);
@@ -1776,11 +1781,18 @@ static void render(uint32_t now) {
       frame("SYS INFO");
       snprintf(b, sizeof(b), "BAT: %d%% %.2fV", battPct(vbat), vbat); centre(24, 1, AMBER, b);
       snprintf(b, sizeof(b), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024)); centre(40, 1, BRIGHT, b);
+        { const char *rr = "?"; switch (esp_reset_reason()) {
+            case ESP_RST_POWERON: rr = "POWERON"; break; case ESP_RST_PANIC: rr = "PANIC"; break;
+            case ESP_RST_INT_WDT: rr = "INT WDT"; break; case ESP_RST_TASK_WDT: rr = "TASK WDT"; break;
+            case ESP_RST_WDT: rr = "WDT"; break; case ESP_RST_BROWNOUT: rr = "BROWNOUT"; break;
+            case ESP_RST_SW: rr = "SOFTWARE"; break; case ESP_RST_DEEPSLEEP: rr = "DEEPSLEEP"; break;
+            default: break; }
+          snprintf(b, sizeof(b), "LAST RST: %s", rr); centre(104, 1, WARN, b); }
       snprintf(b, sizeof(b), "RTC:%s BLE:%s", rtcOk ? "OK" : "NO", bleConn ? "LINK" : "SCAN"); centre(56, 1, MID, b);
       snprintf(b, sizeof(b), "CHG:%s USB:%s", digitalRead(CHRG_IN) == LOW ? "YES" : "NO",
                digitalRead(USB_DETECT) == HIGH ? "YES" : "NO"); centre(72, 1, BRIGHT, b);
       snprintf(b, sizeof(b), "UP: %lu MIN", (unsigned long)(millis() / 60000)); centre(88, 1, MID, b);
-      centre(106, 1, MID, "BACK: STAT");
+      
       break;
     case M_RF_RUN:
       frame(RF[rfCur]);
@@ -1880,7 +1892,7 @@ static void runRfTool() {
   else if (rfCur == 21) runCaptive();
 }
 static void startWifiPick() {
-  frame("SCANNING WIFI"); centre(56, 1, BRIGHT, "PLEASE WAIT...");
+  frame("SCANNING WIFI"); centre(56, 1, BRIGHT, "PLEASE WAIT..."); flushGfx();
   runWifiScan(); wifiCur = 0; mode = M_WIFI_PICK;
 }
 
@@ -1901,8 +1913,8 @@ void setup() {
   pinMode(TFT_RST, OUTPUT);
   digitalWrite(TFT_RST, LOW); delay(120);
   digitalWrite(TFT_RST, HIGH); delay(240);
-  bus->begin(8000000); gfx->begin(8000000);
-  gfx->displayOn(); gfx->invertDisplay(true); gfxReady = true;
+  bus->begin(8000000); canvas->begin(8000000);
+  tft->displayOn(); tft->invertDisplay(true); gfxReady = true;
 
   backlight(true);
   gfx->fillScreen(BG);
@@ -1916,6 +1928,7 @@ void setup() {
       char b[16]; snprintf(b, sizeof(b), "BOOT %d%%", i);
       gfx->fillRect(10, 94, 108, 12, BG); centre(94, 1, MID, b);
     }
+    flushGfx();
     delay(60);
   }
   pulseVibro(50); delay(940);
@@ -1923,7 +1936,7 @@ void setup() {
   setupBle();
   if (autoNtp && savedSsid.length()) syncNtp(true);
   lastActivity = timerLast = swLast = millis();
-  uiDirty = true; render(millis());
+  uiDirty = true; render(millis()); flushGfx();
 }
 
 void loop() {
@@ -2007,7 +2020,9 @@ void loop() {
         break;
       case M_WIFI_PASS: passCur = wrap(passCur + step, PASS_TOTAL); break;
       default:
-        if (!rep) mode = dir == 0 ? M_MENU : M_RF_MENU;
+        // Jog shortcut only from the stat (watch) screen. Everywhere else
+        // left/right does nothing here; RF TOOLS is via MENU selection.
+        if (!rep && mode == M_WATCH) mode = dir == 0 ? M_MENU : M_RF_MENU;
         break;
     }
     uiDirty = true;
@@ -2186,18 +2201,15 @@ void loop() {
     bBack.pressedAt = now;  // don't retrigger every loop
   }
 
-  if (now - lastTick >= 90) { render(now); lastTick = now; }
-  if (screenSleeping && !ringing && !metroRun && !vibroOffAt) {
-    // Light sleep in short slices: buttons wake instantly, timer keeps
-    // clock/alarm/BLE serviced. Screen-off standby is the big battery win.
-    for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK})
-      gpio_wakeup_enable((gpio_num_t)p, GPIO_INTR_HIGH_LEVEL);
-    esp_sleep_enable_gpio_wakeup();
-    esp_sleep_enable_timer_wakeup(400000);  // 400ms
-    esp_light_sleep_start();
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-  } else {
-    delay(10);
+  if (now - lastTick >= 90) {
+    bool wasDirty = uiDirty;
+    render(now); lastTick = now;
+    if (wasDirty || mode == M_WATCH || mode == M_ALERTS || mode == M_TIMER ||
+        mode == M_STOPWATCH || mode == M_POMO || mode == M_TOTP || mode == M_RF_RUN)
+      flushGfx();
   }
+  // Light sleep disabled: prime suspect for reboot ~2min after boot
+  // (auto-off at 30s, then sleep slices with BLE/LEDC active -> panic).
+  // Screen-off + slow loop still saves most of the power.
+  delay(screenSleeping ? 50 : 10);
 }
