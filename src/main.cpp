@@ -222,10 +222,17 @@ static void backlight(bool on) {
   }
   screenSleeping = !on;
 }
+static bool advStoppedForSleep = false;
+static uint32_t sleepSlices = 0;
 static bool wakeTouch(uint32_t now) {
   lastActivity = now;
   if (!screenSleeping) return false;
-  backlight(true); uiDirty = true; return true;
+  backlight(true); uiDirty = true;
+  if (advStoppedForSleep && bleInit && !bleConn) {
+    NimBLEDevice::getAdvertising()->start();  // visible to Gadgetbridge again
+    advStoppedForSleep = false;
+  }
+  return true;
 }
 
 static void flushGfx() { if (gfxReady) canvas->flush(); }
@@ -1791,7 +1798,7 @@ static void render(uint32_t now) {
       snprintf(b, sizeof(b), "RTC:%s BLE:%s", rtcOk ? "OK" : "NO", bleConn ? "LINK" : "SCAN"); centre(56, 1, MID, b);
       snprintf(b, sizeof(b), "CHG:%s USB:%s", digitalRead(CHRG_IN) == LOW ? "YES" : "NO",
                digitalRead(USB_DETECT) == HIGH ? "YES" : "NO"); centre(72, 1, BRIGHT, b);
-      snprintf(b, sizeof(b), "UP: %lu MIN", (unsigned long)(millis() / 60000)); centre(88, 1, MID, b);
+      snprintf(b, sizeof(b), "UP:%luM SLP:%lu", (unsigned long)(millis() / 60000), (unsigned long)sleepSlices); centre(88, 1, MID, b);
       
       break;
     case M_RF_RUN:
@@ -2208,8 +2215,30 @@ void loop() {
         mode == M_STOPWATCH || mode == M_POMO || mode == M_TOTP || mode == M_RF_RUN)
       flushGfx();
   }
-  // Light sleep disabled: prime suspect for reboot ~2min after boot
-  // (auto-off at 30s, then sleep slices with BLE/LEDC active -> panic).
-  // Screen-off + slow loop still saves most of the power.
-  delay(screenSleeping ? 50 : 10);
+  // Light sleep, safe version: NEVER while BLE is connected (forcing sleep
+  // under NimBLE's host task is what panicked ~2min in). Only when the
+  // screen is off AND disconnected, with advertising + Wi-Fi stopped.
+  // 400ms slices keep clock/alarm/timer serviced; buttons wake instantly.
+  if (screenSleeping && !bleConn && !ringing && !metroRun && !vibroOffAt) {
+    if (!advStoppedForSleep) {
+      if (bleInit) NimBLEDevice::getAdvertising()->stop();
+      if (WiFi.getMode() != WIFI_OFF) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
+      advStoppedForSleep = true;
+    }
+    for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK})
+      gpio_wakeup_enable((gpio_num_t)p, GPIO_INTR_HIGH_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+    esp_sleep_enable_timer_wakeup(400000);
+    Serial.flush();
+    esp_light_sleep_start();
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    sleepSlices++;
+  } else {
+    if (advStoppedForSleep && bleInit && !bleConn && !screenSleeping) {
+      NimBLEDevice::getAdvertising()->start();
+      advStoppedForSleep = false;
+    }
+    delay(screenSleeping ? 50 : 10);
+  }
 }
