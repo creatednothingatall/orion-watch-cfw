@@ -225,6 +225,7 @@ static void ledsInit() {
 static void allLedsOff() {
   digitalWrite(6, LOW); digitalWrite(34, LOW);
   digitalWrite(1, HIGH); digitalWrite(4, HIGH);
+  pinMode(33, INPUT);
 }
 static const int BL_DUTY[] = {205, 150, 80, 0};  // active-low, 0 = full bright
 static void backlight(bool on) {
@@ -1702,19 +1703,33 @@ static void render(uint32_t now) {
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_LEDTEST) {
-    static const struct { int pin; bool low; const char *name; } T[] = {
-      {6, false, "GPIO6 LED?"}, {34, false, "GPIO34 LED?"},
-      {1, true, "GPIO1 RGB RED?"}, {4, true, "GPIO4 RGB GREEN?"},
-      {-1, false, "ALL OFF"},
+    // states: GPIO6, GPIO34, GPIO1, GPIO4, GPIO33 (-1 = input/floating)
+    static const struct { const char *name; int p[5]; } T[] = {
+      {"BASELINE",        {0,0,1,1,-1}},
+      {"6 HIGH",          {1,0,1,1,-1}},
+      {"34 HIGH",         {0,1,1,1,-1}},
+      {"6+34 HIGH",       {1,1,1,1,-1}},
+      {"1 LOW",           {0,0,0,1,-1}},
+      {"4 LOW",           {0,0,1,0,-1}},
+      {"1+4 LOW",         {0,0,0,0,-1}},
+      {"34H + 1L",        {0,1,0,1,-1}},
+      {"34H + 4L",        {0,1,1,0,-1}},
+      {"33 HIGH",         {0,0,1,1,1}},
+      {"33 LOW",          {0,0,1,1,0}},
+      {"ALL FLIPPED",     {1,1,0,0,0}},
     };
-    int idx = (now / 1200) % 5;
+    static const int PINS[5] = {6, 34, 1, 4, 33};
+    int idx = (now / 2500) % 12;
     static int lastIdx = -1;
     if (!uiDirty && cachedMode == mode && idx == lastIdx) return;
-    allLedsOff();
-    if (T[idx].pin >= 0) digitalWrite(T[idx].pin, T[idx].low ? LOW : HIGH);
-    frame("LED TEST");
-    centre(44, 2, AMBER, T[idx].name);
-    centre(76, 1, BRIGHT, "WHAT LIT UP?");
+    for (int i = 0; i < 5; i++) {
+      if (T[idx].p[i] < 0) pinMode(PINS[i], INPUT);
+      else { pinMode(PINS[i], OUTPUT); digitalWrite(PINS[i], T[idx].p[i] ? HIGH : LOW); }
+    }
+    frame("LED TEST 2");
+    centre(40, 2, AMBER, T[idx].name);
+    char buf[16]; snprintf(buf, sizeof(buf), "STEP %d/12", idx + 1);
+    centre(72, 1, BRIGHT, buf);
     centre(104, 1, MID, "BACK: APPS");
     lastIdx = idx; cachedMode = mode; uiDirty = false; return;
   }
@@ -2154,7 +2169,7 @@ void loop() {
       case M_OPTIONS: optCur = wrap(optCur + step, 10); break;
       case M_REPLY: replyCur = wrap(replyCur + step, countOf(REPLIES)); break;
       case M_APPS: appCur = wrap(appCur + step, countOf(APPS)); break;
-      case M_CALC: calcCur = wrap(calcCur + step, (int)strlen(CALC_KEYS)); break;
+      case M_CALC: calcCur = wrap(calcCur - step, (int)strlen(CALC_KEYS)); break;  // lever direction inverted for calc
       case M_SUBNET:
         if (subnetStep < 4) subnetOct[subnetStep] = constrain(subnetOct[subnetStep] - step * (rep ? 10 : 1), 0, 255);
         else subnetCidr = constrain(subnetCidr - step, 0, 32);
