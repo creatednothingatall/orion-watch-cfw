@@ -144,7 +144,7 @@ static int lastScroll = -1;
 static int rxBytes = 0, rxChunks = 0;
 static int cachedSec = -1;
 static float cachedVolts = -1;
-static float battCal = 2.0f;
+static float battCal = 4.30f;  // divider ratio, from ADC 941mV charging
 static String wxCond = "", wxLoc = "", musTrack = "", musArtist = "";
 static int wxTempC = 999, wxHum = -1, wxRain = -1;
 static uint32_t wxAt = 0;
@@ -409,13 +409,13 @@ static void loadPrefs() {
   wifiCount = constrain(prefs.getInt("wcnt", 0), 0, 8);
   for (int i = 0; i < 8; i++) { char k[5]; snprintf(k,5,"ws%d",i); wifiSsids[i] = prefs.getString(k, ""); snprintf(k,5,"wp%d",i); wifiPasses[i] = prefs.getString(k, ""); }
   alarmOn = prefs.getBool("alm_en", false); alarmH = prefs.getInt("alm_h", 7);
-  alarmM = prefs.getInt("alm_m", 0); timerSetMin = prefs.getInt("tmr_m", 5); battCal = prefs.getFloat("bcal", 2.0f); vibStr = prefs.getInt("vstr", 1);
+  alarmM = prefs.getInt("alm_m", 0); timerSetMin = prefs.getInt("tmr_m", 5); battCal = prefs.getFloat("bcal", 4.30f); vibStr = prefs.getInt("vstr", 1);
   prefs.end();
   brightIdx = constrain(brightIdx, 0, 3); vibStr = constrain(vibStr, 0, 2); autoOffIdx = constrain(autoOffIdx, 0, 3);
   alarmH = constrain(alarmH, 0, 23); alarmM = constrain(alarmM, 0, 59);
   timerSetMin = constrain(timerSetMin, 1, 180);
   timerRemain = (uint32_t)timerSetMin * 60000UL;
-  if (battCal < 1.0f || battCal > 4.0f) battCal = 2.0f;
+  if (battCal < 3.5f || battCal > 5.0f) battCal = 4.30f;  // migrate old 2.0 guess
   if (!wifiCount && savedSsid.length()) { wifiSsids[0] = savedSsid; wifiPasses[0] = savedPass; wifiCount = 1; }
   if (wifiCount) { savedSsid = wifiSsids[0]; savedPass = wifiPasses[0]; }
 }
@@ -1343,9 +1343,9 @@ static void statIcons() {
   if (musPlaying) list[n++] = {6, BRIGHT};                 // music
   if (autoNtp && wifiCount) list[n++] = {7, MID};          // auto sync
   gfx->fillRect(6, 107, 116, 16, BG);
-  int x0 = 64 - (n * 18 - 6) / 2;
+  int x0 = 40 - (n * 15 - 5) / 2;  // leave bottom-right for battery
   for (int i = 0; i < n; i++) {
-    int x = x0 + i * 18, y = 115; uint16_t c = list[i].col;
+    int x = x0 + i * 15, y = 115; uint16_t c = list[i].col;
     switch (list[i].kind) {
       case 0:  // bluetooth rune
         gfx->drawLine(x, y - 6, x, y + 6, c);
@@ -1389,6 +1389,19 @@ static void statIcons() {
   }
 }
 
+static void battCorner(int pct) {
+  bool charging = digitalRead(CHRG_IN) == LOW;
+  uint16_t c = charging ? AMBER : pct <= 15 ? WARN : pct <= 30 ? AMBER : BRIGHT;
+  gfx->fillRect(82, 107, 42, 16, BG);
+  gfx->drawRect(84, 111, 18, 9, c);            // battery outline
+  gfx->fillRect(102, 113, 2, 5, c);            // nub
+  int w = constrain(pct * 16 / 100, pct > 0 ? 1 : 0, 16);
+  if (w) gfx->fillRect(85, 112, w, 7, c);      // fill level
+  char b[8]; snprintf(b, sizeof(b), "%d%%", pct);
+  gfx->setTextSize(1); gfx->setTextColor(c, BG);
+  gfx->setCursor(106, 112); gfx->print(b);
+}
+
 static void drawWatch(struct tm *t, float vbat) {
   static int lastMin = -1, lastPct = -1;
   static int lastIconKey = -1;
@@ -1420,6 +1433,7 @@ static void drawWatch(struct tm *t, float vbat) {
   }
   if (battCh || timeCh) { rainHud(75, vbat); lastPct = pct; }
   if (footCh) { statIcons(); lastIconKey = iconKey; }
+  if (footCh || battCh) battCorner(pct);
   cachedMode = M_WATCH; cachedVolts = vbat; uiDirty = false;
 }
 
@@ -2147,8 +2161,11 @@ static void ledUpdate(uint32_t now) {
     r = g = ph < 1200;
   } else if (usb) {                           // plugged in, full: green solid
     g = true;
-  } else if (pct <= 15) {                     // low battery: BR red double blink
-    br = ph < 150 || (ph >= 300 && ph < 450);
+  } else if (pct > 0 && pct <= 15 &&
+             (screenSleeping ? (now % 30000) < 200 : (now % 120000) < 10000)) {
+    // low battery: warn briefly, then quiet. Awake: 10s every 2min.
+    // Asleep: one short blink every 30s.
+    br = screenSleeping ? true : (ph < 150 || (ph >= 300 && ph < 450));
   } else if (timerRun || pomoRun || metroRun) { // running app: white heartbeat
     r = g = b = (now % 1000) < 120;
   } else if (musPlaying) {                    // music: cyan slow pulse
@@ -2157,7 +2174,7 @@ static void ledUpdate(uint32_t now) {
     b = (now % 4000) < 200;
   } else if (screenSleeping && WiFi.status() == WL_CONNECTED) {
     g = (now % 4000) < 200;                    // asleep + wifi: green blink
-  } else if (screenSleeping && pct <= 30) {
+  } else if (screenSleeping && pct > 15 && pct <= 30) {
     br = (now % 4000) < 200;                   // asleep, battery getting low
   }
   int state = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (br ? 8 : 0);
@@ -2397,7 +2414,7 @@ void loop() {
           else if (optCur == 4) { vibStr = wrap(vibStr + 1, 3); vibOn = true; savePrefs(); pulseVibro(150); }
           else if (optCur == 5) { brightIdx = wrap(brightIdx + 1, 4); savePrefs(); backlight(true); }
           else if (optCur == 6) { autoOffIdx = wrap(autoOffIdx + 1, 4); savePrefs(); }
-          else if (optCur == 7) { battCal += 0.05f; if (battCal > 2.60f) battCal = 1.60f; savePrefs(); }
+          else if (optCur == 7) { battCal += 0.05f; if (battCal > 4.80f) battCal = 3.80f; savePrefs(); }
           else if (optCur == 8) { pulseVibro(60); delay(80); ESP.restart(); }
           else { pulseVibro(80); delay(100); vibroWrite(false); backlight(false); mode = M_WATCH; }
           break;
