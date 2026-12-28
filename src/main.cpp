@@ -217,11 +217,15 @@ static void setRgb(bool r, bool g, bool b) {  // active-LOW
 static const int BL_DUTY[] = {205, 150, 80, 0};  // active-low, 0 = full bright
 static void backlight(bool on) {
   if (on) {
-    if (gfxReady) tft->displayOn();
+    if (gfxReady) { bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(5); tft->displayOn(); }
+    ledcAttach(TFT_BL, 5000, 8);
     ledcWrite(TFT_BL, BL_DUTY[brightIdx]);
   } else {
-    ledcWrite(TFT_BL, 255);
-    if (gfxReady) tft->displayOff();  // blank panel too, not just backlight
+    // PWM duty 255 still glows on this active-low backlight: detach and
+    // drive the pin hard HIGH, and put the panel itself to sleep (SLPIN).
+    ledcDetach(TFT_BL);
+    pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, HIGH);
+    if (gfxReady) { tft->displayOff(); bus->beginWrite(); bus->writeCommand(0x10); bus->endWrite(); }
   }
   screenSleeping = !on;
 }
