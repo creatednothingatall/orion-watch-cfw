@@ -1,4 +1,4 @@
-// DIONOS - Orion Watch CFW v3.0.1 (full integrated build)
+// DIONOS - Orion Watch CFW v3.0.2 (full integrated build)
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <ESPmDNS.h>
@@ -77,7 +77,7 @@ static float railY = 26.0f;
 static float animPhase = 0.0f;
 static int alertsPage = 0; // 0 = alerts, 1 = BLE RX Inspector
 static uint32_t alertShownAt = 0;
-static constexpr uint32_t ALERT_AUTO_DISMISS_MS = 6000;
+static constexpr uint32_t ALERT_AUTO_DISMISS_MS = 8000;
 
 static const char *MENU[] = {"CLOCKS","MUSIC","APPS","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","FIND PHONE","OPTIONS"};
 static const char *CLOCKS[] = {"TIMER","STOPWATCH","ALARM"};
@@ -105,7 +105,7 @@ static const char *VIB_STR_L[] = {"LOW","MED","HIGH"};
 static const char *BRIGHT_L[] = {"LOW","MED","HIGH","MAX"};
 static uint32_t rfHoverSince = 0;
 static int rfHoverCur = -1, rfDescScroll = -1;
-static bool rfDescActive = false;
+static bool rfDescActive = false, rfJumpDescOnEnter = false;
 
 static const char *RF_DESC[] = {
   "Lists nearby Wi-Fi networks, strongest first, with channel and signal. Click a network for full detail.",
@@ -527,7 +527,7 @@ static void playBootIntro() {
       }
       if (he > 250) {
         gfx->drawFastHLine(16, 84, 96, MID);
-        centre(92, 1, AMBER, "ORION WATCH v3.0.1");
+        centre(92, 1, AMBER, "ORION WATCH v3.0.2");
       }
       if (!buzzed) { pulseVibro(45); buzzed = true; }
     }
@@ -1324,7 +1324,11 @@ static void render(uint32_t now) {
     drawSciFiDeck("OPTIONS", optPtrs, 10, optCur, 7, false, now); return;
   }
   if (mode == M_RF_MENU) {
-    if (rfCur != rfHoverCur) { rfHoverCur = rfCur; rfHoverSince = now; rfDescScroll = -1; if (rfDescActive) { cachedMode = (Mode)-1; rfDescActive = false; } }
+    if (cachedMode != M_RF_MENU && rfJumpDescOnEnter) {
+      rfHoverCur = rfCur; rfHoverSince = now - 2000; rfDescScroll = -1; rfDescActive = true; rfJumpDescOnEnter = false;
+    } else if (rfCur != rfHoverCur) {
+      rfHoverCur = rfCur; rfHoverSince = now; rfDescScroll = -1; if (rfDescActive) { cachedMode = (Mode)-1; rfDescActive = false; }
+    }
     if (now - rfHoverSince < 2000) { drawSciFiDeck("RF TOOLS", RF, countOf(RF), rfCur, 7, false, now); return; }
     String desc = (rfCur >= 0 && rfCur < countOf(RF_DESC)) ? RF_DESC[rfCur] : "No description.";
     String lines[16]; int n = 0;
@@ -1858,7 +1862,7 @@ void loop() {
       case M_RF_RUN: if (!scans.empty()) rfListCur = wrap(rfListCur + step, scans.size()); break;
       case M_WIFI_PASS: passCur = wrap(passCur + step, PASS_TOTAL); break;
       case M_WIFI_SAVED: if (wifiCount) wifiSavedCur = wrap(wifiSavedCur + step, wifiCount); break;
-      default: if (!rep && mode == M_WATCH) mode = dir == 0 ? M_MENU : M_RF_MENU; break;
+      default: if (!rep && mode == M_WATCH && dir == 0) mode = M_MENU; break;
     }
     uiDirty = true;
   }
@@ -1873,6 +1877,7 @@ void loop() {
           static const Mode dest[] = {M_CLOCKS,M_PHONE,M_APPS,M_TIME,M_SYS,M_RF_MENU,M_ALERTS,M_WATCH,M_OPTIONS};
           if (menuCur == 7) { sendGb("{\"t\":\"findPhone\",\"n\":true}"); pulseVibro(120); }
           mode = dest[menuCur];
+          if (mode == M_RF_MENU) rfJumpDescOnEnter = true;
           if (mode == M_ALERTS) { alertsPage = 0; alertShownAt = now; }
           break;
         }
@@ -1968,7 +1973,8 @@ void loop() {
                mode == M_MOON || mode == M_NAV || mode == M_LEDTEST || mode == M_UNIT || mode == M_RESIST || mode == M_SIMON || mode == M_BREATH) {
         metroRun = false; allLedsOff(); morseQuiz = false; mode = M_APPS;
       } else if (mode == M_APPS) mode = M_MENU; else if (mode == M_WIFI_DETAIL) mode = M_RF_RUN;
-      else if (mode == M_RF_RUN) { mode = M_RF_MENU; setLeds(0); } else mode = mode != M_WATCH ? M_WATCH : M_MENU;
+      else if (mode == M_RF_RUN) { mode = M_RF_MENU; rfJumpDescOnEnter = true; setLeds(0); }
+      else mode = mode != M_WATCH ? M_WATCH : M_MENU;
       uiDirty = true;
     }
   }
