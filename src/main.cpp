@@ -144,7 +144,7 @@ static int lastScroll = -1;
 static int rxBytes = 0, rxChunks = 0;
 static int cachedSec = -1;
 static float cachedVolts = -1;
-static float battCal = 4.34f;  // divider ratio, calibrated full: 4200mV/967mV ADC
+static float battCal = 4.30f;  // divider ratio, likely 330k/100k; charger terminates ~4.16V
 static String wxCond = "", wxLoc = "", musTrack = "", musArtist = "";
 static int wxTempC = 999, wxHum = -1, wxRain = -1;
 static uint32_t wxAt = 0;
@@ -195,10 +195,13 @@ static float battVolts() {
   return (sum / 16.0f) / 1000.0f * battCal;
 }
 static int battPct(float v) {
+  // Unplugged, the sense point sags ~0.16V under load (4.16V plugged
+  // full read 3.96V the instant the charger was pulled).
+  if (digitalRead(CHRG_IN) == HIGH) v += 0.16f;  // GPIO13 reads HIGH even unplugged, do not trust it
   // LiPo discharge curve, not a straight line
   static const struct { float v; int p; } C[] = {
     {3.30f,0},{3.50f,10},{3.60f,20},{3.70f,35},{3.80f,50},
-    {3.90f,65},{4.00f,80},{4.10f,90},{4.20f,100}};
+    {3.90f,65},{4.00f,80},{4.08f,90},{4.16f,100}};  // full = charger termination
   if (v <= C[0].v) return 0;
   for (int i = 1; i < 9; i++) if (v <= C[i].v) {
     float f = (v - C[i-1].v) / (C[i].v - C[i-1].v);
@@ -420,13 +423,13 @@ static void loadPrefs() {
   wifiCount = constrain(prefs.getInt("wcnt", 0), 0, 8);
   for (int i = 0; i < 8; i++) { char k[5]; snprintf(k,5,"ws%d",i); wifiSsids[i] = prefs.getString(k, ""); snprintf(k,5,"wp%d",i); wifiPasses[i] = prefs.getString(k, ""); }
   alarmOn = prefs.getBool("alm_en", false); alarmH = prefs.getInt("alm_h", 7);
-  alarmM = prefs.getInt("alm_m", 0); timerSetMin = prefs.getInt("tmr_m", 5); battCal = prefs.getFloat("bcal", 4.34f); vibStr = prefs.getInt("vstr", 1);
+  alarmM = prefs.getInt("alm_m", 0); timerSetMin = prefs.getInt("tmr_m", 5); battCal = prefs.getFloat("bcal", 4.30f); vibStr = prefs.getInt("vstr", 1);
   prefs.end();
   brightIdx = constrain(brightIdx, 0, 3); vibStr = constrain(vibStr, 0, 2); autoOffIdx = constrain(autoOffIdx, 0, 3);
   alarmH = constrain(alarmH, 0, 23); alarmM = constrain(alarmM, 0, 59);
   timerSetMin = constrain(timerSetMin, 1, 180);
   timerRemain = (uint32_t)timerSetMin * 60000UL;
-  if (battCal < 3.5f || battCal > 5.0f || fabsf(battCal - 4.30f) < 0.001f) battCal = 4.34f;
+  if (battCal < 3.5f || battCal > 5.0f || fabsf(battCal - 4.34f) < 0.001f) battCal = 4.30f;
   if (!wifiCount && savedSsid.length()) { wifiSsids[0] = savedSsid; wifiPasses[0] = savedPass; wifiCount = 1; }
   if (wifiCount) { savedSsid = wifiSsids[0]; savedPass = wifiPasses[0]; }
 }
@@ -2155,7 +2158,7 @@ static void ledUpdate(uint32_t now) {
   if (now - last < 100) return;
   last = now;
   bool charging = digitalRead(CHRG_IN) == LOW;
-  bool usb = digitalRead(USB_DETECT) == HIGH;
+  bool usb = digitalRead(USB_DETECT) == HIGH && battVolts() > 4.10f;  // full, not just GPIO13 stuck high
   int pct = battPct(battVolts());
   bool r = false, g = false, b = false, br = false;
   uint32_t ph = now % 2000;
