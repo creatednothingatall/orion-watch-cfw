@@ -209,23 +209,23 @@ static void vibroStop() { vibroWrite(false); vibroOffAt = 0; }
 static void setLeds(int level) {  // 0..4 signal meter
   for (int i = 0; i < 4; i++) digitalWrite(LED_PINS[i], i < level ? HIGH : LOW);
 }
-static void setRgb(bool r, bool g, bool b) {  // active-LOW
-  digitalWrite(RGB_PINS[0], r ? LOW : HIGH);
-  digitalWrite(RGB_PINS[1], g ? LOW : HIGH);
-  digitalWrite(RGB_PINS[2], b ? LOW : HIGH);
+static void setRgb(bool r, bool g, bool b) {  // BL RGB: R=1 G=34 B=4, active-LOW
+  digitalWrite(1, r ? LOW : HIGH);
+  digitalWrite(34, g ? LOW : HIGH);
+  digitalWrite(4, b ? LOW : HIGH);
 }
 // Safe LED pins only: GPIO26 is a flash pin, 45 is strapping, 33 is
 // octal-flash territory. Those stay untouched until proven safe.
 static void ledsInit() {
-  pinMode(6, OUTPUT); digitalWrite(6, LOW);
-  pinMode(34, OUTPUT); digitalWrite(34, LOW);
+  pinMode(6, OUTPUT); digitalWrite(6, LOW);    // BR red, active-high
+  pinMode(34, OUTPUT); digitalWrite(34, HIGH); // RGB green, active-low
   pinMode(1, OUTPUT); digitalWrite(1, HIGH);   // RGB red, active-low
-  pinMode(4, OUTPUT); digitalWrite(4, HIGH);   // RGB green, active-low
+  pinMode(4, OUTPUT); digitalWrite(4, HIGH);   // RGB blue, active-low
 }
 static void allLedsOff() {
-  digitalWrite(6, LOW); digitalWrite(34, LOW);
-  digitalWrite(1, HIGH); digitalWrite(4, HIGH);
-  pinMode(33, INPUT);
+  digitalWrite(6, LOW);
+  digitalWrite(34, HIGH); digitalWrite(1, HIGH); digitalWrite(4, HIGH);
+  pinMode(33, INPUT); pinMode(45, INPUT); pinMode(26, INPUT);
 }
 static const int BL_DUTY[] = {205, 150, 80, 0};  // active-low, 0 = full bright
 static void backlight(bool on) {
@@ -1703,32 +1703,31 @@ static void render(uint32_t now) {
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_LEDTEST) {
-    // states: GPIO6, GPIO34, GPIO1, GPIO4, GPIO33 (-1 = input/floating)
-    static const struct { const char *name; int p[5]; } T[] = {
-      {"BASELINE",        {0,0,1,1,-1}},
-      {"6 HIGH",          {1,0,1,1,-1}},
-      {"34 HIGH",         {0,1,1,1,-1}},
-      {"6+34 HIGH",       {1,1,1,1,-1}},
-      {"1 LOW",           {0,0,0,1,-1}},
-      {"4 LOW",           {0,0,1,0,-1}},
-      {"1+4 LOW",         {0,0,0,0,-1}},
-      {"34H + 1L",        {0,1,0,1,-1}},
-      {"34H + 4L",        {0,1,1,0,-1}},
-      {"33 HIGH",         {0,0,1,1,1}},
-      {"33 LOW",          {0,0,1,1,0}},
-      {"ALL FLIPPED",     {1,1,0,0,0}},
+    // states: GPIO6, GPIO34, GPIO1, GPIO4, GPIO33, GPIO45, GPIO26 (-1 = floating)
+    static const struct { const char *name; int p[7]; } T[] = {
+      {"ALL OFF",     {0,1,1,1,-1,-1,-1}},
+      {"RGB RED",     {0,1,0,1,-1,-1,-1}},
+      {"RGB GREEN",   {0,0,1,1,-1,-1,-1}},
+      {"RGB BLUE",    {0,1,1,0,-1,-1,-1}},
+      {"BR RED 6H",   {1,1,1,1,-1,-1,-1}},
+      {"33 HIGH",     {0,1,1,1,1,-1,-1}},
+      {"33 LOW",      {0,1,1,1,0,-1,-1}},
+      {"45 HIGH",     {0,1,1,1,-1,1,-1}},
+      {"45 LOW",      {0,1,1,1,-1,0,-1}},
+      {"26 HIGH",     {0,1,1,1,-1,-1,1}},
+      {"26 LOW",      {0,1,1,1,-1,-1,0}},
     };
-    static const int PINS[5] = {6, 34, 1, 4, 33};
-    int idx = (now / 2500) % 12;
+    static const int PINS[7] = {6, 34, 1, 4, 33, 45, 26};
+    int idx = (now / 2500) % 11;
     static int lastIdx = -1;
     if (!uiDirty && cachedMode == mode && idx == lastIdx) return;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 7; i++) {
       if (T[idx].p[i] < 0) pinMode(PINS[i], INPUT);
       else { pinMode(PINS[i], OUTPUT); digitalWrite(PINS[i], T[idx].p[i] ? HIGH : LOW); }
     }
-    frame("LED TEST 2");
+    frame("LED TEST 3");
     centre(40, 2, AMBER, T[idx].name);
-    char buf[16]; snprintf(buf, sizeof(buf), "STEP %d/12", idx + 1);
+    char buf[16]; snprintf(buf, sizeof(buf), "STEP %d/11", idx + 1);
     centre(72, 1, BRIGHT, buf);
     centre(104, 1, MID, "BACK: APPS");
     lastIdx = idx; cachedMode = mode; uiDirty = false; return;
