@@ -2231,6 +2231,7 @@ void loop() {
           break;
         }
         case M_CALC: {
+          char k = CALC_KEYS[calcCur];
           if (k == 'C') { calcExpr = ""; calcResult = ""; }
           else if (k == '<') { if (calcExpr.length()) calcExpr.remove(calcExpr.length() - 1); }
           else if (k == '=') {
