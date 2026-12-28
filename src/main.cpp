@@ -195,9 +195,9 @@ static float battVolts() {
   return (sum / 16.0f) / 1000.0f * battCal;
 }
 static int battPct(float v) {
-  // Unplugged, the sense point sags ~0.16V under load (4.16V plugged
+  // Unplugged, the sense point sags ~0.20V under load (4.16V plugged
   // full read 3.96V the instant the charger was pulled).
-  if (digitalRead(CHRG_IN) == HIGH) v += 0.16f;  // GPIO13 reads HIGH even unplugged, do not trust it
+  if (digitalRead(CHRG_IN) == HIGH) v += 0.20f;  // full measured sag  // GPIO13 reads HIGH even unplugged, do not trust it
   // LiPo discharge curve, not a straight line
   static const struct { float v; int p; } C[] = {
     {3.30f,0},{3.50f,10},{3.60f,20},{3.70f,35},{3.80f,50},
