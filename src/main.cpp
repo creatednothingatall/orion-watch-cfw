@@ -144,7 +144,7 @@ static int lastScroll = -1;
 static int rxBytes = 0, rxChunks = 0;
 static int cachedSec = -1;
 static float cachedVolts = -1;
-static float battCal = 4.30f;  // divider ratio, from ADC 941mV charging
+static float battCal = 4.34f;  // divider ratio, calibrated full: 4200mV/967mV ADC
 static String wxCond = "", wxLoc = "", musTrack = "", musArtist = "";
 static int wxTempC = 999, wxHum = -1, wxRain = -1;
 static uint32_t wxAt = 0;
@@ -194,7 +194,18 @@ static float battVolts() {
   for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BAT_ADC);
   return (sum / 16.0f) / 1000.0f * battCal;
 }
-static int battPct(float v) { return constrain((int)((v - 3.30f) / 0.90f * 100.0f), 0, 100); }
+static int battPct(float v) {
+  // LiPo discharge curve, not a straight line
+  static const struct { float v; int p; } C[] = {
+    {3.30f,0},{3.50f,10},{3.60f,20},{3.70f,35},{3.80f,50},
+    {3.90f,65},{4.00f,80},{4.10f,90},{4.20f,100}};
+  if (v <= C[0].v) return 0;
+  for (int i = 1; i < 9; i++) if (v <= C[i].v) {
+    float f = (v - C[i-1].v) / (C[i].v - C[i-1].v);
+    return (int)(C[i-1].p + f * (C[i].p - C[i-1].p) + 0.5f);
+  }
+  return 100;
+}
 
 static const int VIB_DUTY[] = {110, 185, 255};
 static void vibroWrite(bool on) { ledcWrite(VIBRO, on ? VIB_DUTY[vibStr] : 0); }
@@ -409,13 +420,13 @@ static void loadPrefs() {
   wifiCount = constrain(prefs.getInt("wcnt", 0), 0, 8);
   for (int i = 0; i < 8; i++) { char k[5]; snprintf(k,5,"ws%d",i); wifiSsids[i] = prefs.getString(k, ""); snprintf(k,5,"wp%d",i); wifiPasses[i] = prefs.getString(k, ""); }
   alarmOn = prefs.getBool("alm_en", false); alarmH = prefs.getInt("alm_h", 7);
-  alarmM = prefs.getInt("alm_m", 0); timerSetMin = prefs.getInt("tmr_m", 5); battCal = prefs.getFloat("bcal", 4.30f); vibStr = prefs.getInt("vstr", 1);
+  alarmM = prefs.getInt("alm_m", 0); timerSetMin = prefs.getInt("tmr_m", 5); battCal = prefs.getFloat("bcal", 4.34f); vibStr = prefs.getInt("vstr", 1);
   prefs.end();
   brightIdx = constrain(brightIdx, 0, 3); vibStr = constrain(vibStr, 0, 2); autoOffIdx = constrain(autoOffIdx, 0, 3);
   alarmH = constrain(alarmH, 0, 23); alarmM = constrain(alarmM, 0, 59);
   timerSetMin = constrain(timerSetMin, 1, 180);
   timerRemain = (uint32_t)timerSetMin * 60000UL;
-  if (battCal < 3.5f || battCal > 5.0f) battCal = 4.30f;  // migrate old 2.0 guess
+  if (battCal < 3.5f || battCal > 5.0f || fabsf(battCal - 4.30f) < 0.001f) battCal = 4.34f;
   if (!wifiCount && savedSsid.length()) { wifiSsids[0] = savedSsid; wifiPasses[0] = savedPass; wifiCount = 1; }
   if (wifiCount) { savedSsid = wifiSsids[0]; savedPass = wifiPasses[0]; }
 }
@@ -1986,7 +1997,7 @@ static void render(uint32_t now) {
       snprintf(b, sizeof(b), "RTC:%s BLE:%s", rtcOk ? "OK" : "NO", bleConn ? "LINK" : "SCAN"); centre(56, 1, MID, b);
       snprintf(b, sizeof(b), "CHG:%s USB:%s", digitalRead(CHRG_IN) == LOW ? "YES" : "NO",
                digitalRead(USB_DETECT) == HIGH ? "YES" : "NO"); centre(72, 1, BRIGHT, b);
-      snprintf(b, sizeof(b), "UP:%luM SLP:%lu PM:%s", (unsigned long)(millis() / 60000), (unsigned long)sleepSlices, pmOk ? "ON" : "OFF"); centre(88, 1, MID, b);
+      snprintf(b, sizeof(b), "UP:%luM PM:%s", (unsigned long)(millis() / 60000), pmOk ? "ON" : "OFF"); centre(88, 1, MID, b);
       
       break;
     case M_RF_RUN:
