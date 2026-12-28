@@ -57,16 +57,16 @@ static Preferences prefs;
 
 enum Mode { M_WATCH, M_MENU, M_TIME, M_WIFI_PICK, M_WIFI_PASS, M_SYS,
             M_RF_MENU, M_RF_RUN, M_ALERTS, M_OPTIONS, M_CLOCKS,
-            M_TIMER, M_STOPWATCH, M_ALARM, M_PHONE, M_WIFI_DETAIL, M_REPLY, M_APPS, M_CALC, M_SUBNET, M_HEX, M_FLASH, M_QR, M_POMO, M_AGENDA, M_BATGRAPH, M_CALL, M_TOTP, M_PASSGEN, M_DICE, M_METRO, M_MORSE, M_MOON, M_NAV, M_WIFI_SAVED, M_LEDTEST };
+            M_TIMER, M_STOPWATCH, M_ALARM, M_PHONE, M_WIFI_DETAIL, M_REPLY, M_APPS, M_CALC, M_SUBNET, M_HEX, M_FLASH, M_QR, M_POMO, M_AGENDA, M_BATGRAPH, M_CALL, M_TOTP, M_PASSGEN, M_DICE, M_METRO, M_MORSE, M_MOON, M_NAV, M_WIFI_SAVED, M_LEDTEST, M_UNIT, M_RESIST, M_SIMON, M_BREATH };
 static Mode mode = M_WATCH, cachedMode = (Mode)-1;
 static bool uiDirty = true, screenSleeping = false, gfxReady = false;
 static uint32_t lastActivity = 0, lastTick = 0, vibroOffAt = 0;
 
 static const char *MENU[] = {"CLOCKS","MUSIC","APPS","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","FIND PHONE","OPTIONS"};
 static const char *CLOCKS[] = {"TIMER","STOPWATCH","ALARM"};
-static const char *APPS[] = {"CALCULATOR","SUBNET CALC","HEX CONV","FLASHLIGHT","QR WIFI","POMODORO","AGENDA","CAMERA","BATTERY GRAPH","TOTP","PASS GEN","DICE","METRONOME","MORSE","MOON/SUN","NAVIGATION","LED TEST"};
+static const char *APPS[] = {"CALCULATOR","SUBNET CALC","HEX CONV","FLASHLIGHT","QR WIFI","POMODORO","AGENDA","CAMERA","BATTERY GRAPH","TOTP","PASS GEN","DICE","METRONOME","MORSE","MOON/SUN","NAVIGATION","LED TEST","UNIT CONV","RESISTOR","SIMON","BREATHING"};
 static int appCur = 0;
-static const char *RF[] = {"WIFI SCAN","BLE SCAN","RSSI RADAR","CHAN GRAPH","GW PORTS","TRACKERS","DEAUTH WATCH","WARDRIVE","HANDSHAKE","GATT EXPLORE","ROGUE AP","ARP WATCH","BANNERS","PROBE SNIFF","BEACON MSG","PING GW","DNS LOOKUP","BLE FINDER","MDNS BROWSE","IBEACON","CHAN BUSY","CAPTIVE?","RF SUMMARY"};
+static const char *RF[] = {"WIFI SCAN","BLE SCAN","RSSI RADAR","CHAN GRAPH","GW PORTS","TRACKERS","DEAUTH WATCH","WARDRIVE","HANDSHAKE","GATT EXPLORE","ROGUE AP","ARP WATCH","BANNERS","PROBE SNIFF","BEACON MSG","PING GW","DNS LOOKUP","BLE FINDER","MDNS BROWSE","IBEACON","CHAN BUSY","CAPTIVE?","RF SUMMARY","LAN HOSTS","WAKE ON LAN","AP AUDIT","EVIL TWIN"};
 template <size_t N> static constexpr int countOf(const char *const (&)[N]) { return (int)N; }
 static int menuCur = 0, clockCur = 0, rfCur = 0, optCur = 0, wifiCur = 0, rfListCur = 0;
 static int cachedCursor = -1, cachedStateKey = -1;
@@ -177,6 +177,11 @@ static String genPass = "";
 static int diceVal = 6, coinVal = 0;
 static int metroBpm = 90;
 static bool metroRun = false;
+static int unitIdx = 0, unitVal = 10;
+static int resistBand[4] = {1, 0, 2, 0}, resistSel = 0;  // digit,digit,mult,tol
+static uint8_t simonSeq[32]; static int simonLen = 0, simonPos = 0, simonPhase = 0, simonShow = 0;
+static uint32_t simonNextAt = 0; static int simonLit = -1;
+static uint32_t breathStart = 0;
 static uint32_t metroNext = 0;
 static int morseLetter = 0, morseGuess = 0;
 static bool morseQuiz = false;
@@ -1923,6 +1928,95 @@ static void render(uint32_t now) {
     cachedMode = mode; uiDirty = false; return;
   }
 
+
+  if (mode == M_UNIT || mode == M_RESIST || mode == M_SIMON || mode == M_BREATH) {
+    if (mode == M_UNIT) {
+      static const struct { const char *from, *to; float f, add; } U[] = {
+        {"KM","MI",0.6214f,0},{"MI","KM",1.6093f,0},{"M","FT",3.2808f,0},
+        {"CM","IN",0.3937f,0},{"KG","LB",2.2046f,0},{"LB","KG",0.4536f,0},
+        {"G","OZ",0.03527f,0},{"C","F",1.8f,32},{"F","C",0.5556f,-17.7778f},
+        {"L","GAL UK",0.21997f,0},{"MPH","KMH",1.6093f,0},{"MB","GB",0.0009766f,0},
+      };
+      frame("UNIT CONV");
+      char b[32];
+      snprintf(b, sizeof(b), "%d %s", unitVal, U[unitIdx].from);
+      centre(36, 2, BRIGHT, b);
+      float out = unitVal * U[unitIdx].f + U[unitIdx].add;
+      if (U[unitIdx].from[0] == 'F') out = (unitVal - 32) * 0.5556f;
+      snprintf(b, sizeof(b), "= %.3g %s", out, U[unitIdx].to);
+      centre(66, 2, AMBER, b);
+      centre(100, 1, MID, "L/R:VALUE CLK:UNIT");
+      centre(114, 1, MID, "BACK: APPS");
+    } else if (mode == M_RESIST) {
+      static const char *COLS[] = {"BLACK","BROWN","RED","ORANGE","YELLOW",
+                                   "GREEN","BLUE","VIOLET","GREY","WHITE"};
+      static const uint16_t RGB565[] = {0x0000,0xA145,0xF800,0xFD20,0xFFE0,
+                                        0x07E0,0x001F,0x801F,0x8410,0xFFFF};
+      frame("RESISTOR");
+      // resistor body with 4 bands
+      gfx->drawRect(14, 44, 100, 26, MID);
+      gfx->drawLine(2, 57, 14, 57, MID); gfx->drawLine(114, 57, 126, 57, MID);
+      for (int i = 0; i < 4; i++) {
+        int x = 26 + i * 20;
+        int ci = i < 3 ? resistBand[i] : 1;  // tolerance fixed brown 1%
+        gfx->fillRect(x, 45, 10, 24, RGB565[ci]);
+        if (i == resistSel) gfx->drawRect(x - 2, 42, 14, 30, AMBER);
+      }
+      double ohms = (resistBand[0] * 10 + resistBand[1]) * pow(10.0, resistBand[2]);
+      char b[32];
+      if (ohms >= 1000000) snprintf(b, sizeof(b), "%.3g Mohm 1%%", ohms / 1000000);
+      else if (ohms >= 1000) snprintf(b, sizeof(b), "%.3g kohm 1%%", ohms / 1000);
+      else snprintf(b, sizeof(b), "%.3g ohm 1%%", ohms);
+      centre(80, 2, AMBER, b);
+      centre(100, 1, MID, String("BAND: ") + COLS[resistBand[resistSel < 3 ? resistSel : 0]]);
+      centre(114, 1, MID, "L/R:COL CLK:BAND");
+    } else if (mode == M_SIMON) {
+      // playback state machine
+      if (simonPhase == 1 && now >= simonNextAt) {
+        if (simonShow < simonLen) {
+          simonLit = simonSeq[simonShow];
+          setRgb(simonLit == 0, simonLit == 1, simonLit == 2);
+          digitalWrite(6, simonLit == 1 ? HIGH : LOW);
+          simonShow++; simonNextAt = now + 450;
+        } else if (simonLit >= 0) {
+          simonLit = -1; allLedsOff(); simonNextAt = now + 250;
+        } else { simonPhase = 2; simonPos = 0; }
+      }
+      frame("SIMON");
+      static const char *NAMES[] = {"LEFT","CLICK","RIGHT"};
+      static const uint16_t SCOL[] = {WARN, BRIGHT, 0x001F};
+      for (int i = 0; i < 3; i++) {
+        int x = 14 + i * 36;
+        if (simonLit == i) gfx->fillCircle(x + 14, 52, 14, SCOL[i]);
+        else gfx->drawCircle(x + 14, 52, 14, SCOL[i]);
+        centre(72, 1, MID, i == 1 ? "L   CLK   R" : "");
+      }
+      char b[32];
+      if (simonPhase == 0) centre(88, 1, AMBER, "CLICK TO START");
+      else if (simonPhase == 1) { snprintf(b, sizeof(b), "WATCH... LVL %d", simonLen); centre(88, 1, AMBER, b); }
+      else if (simonPhase == 2) { snprintf(b, sizeof(b), "YOUR TURN %d/%d", simonPos, simonLen); centre(88, 1, BRIGHT, b); }
+      else { snprintf(b, sizeof(b), "GAME OVER: %d", simonLen - 1); centre(88, 1, WARN, b); }
+      centre(106, 1, MID, "RED=L GRN=CLK BLU=R");
+      centre(118, 1, MID, "BACK: APPS");
+    } else {  // M_BREATH box breathing 4-4-4-4
+      if (!breathStart) breathStart = now;
+      uint32_t t = (now - breathStart) % 16000;
+      int ph = t / 4000; int sec = 4 - (t % 4000) / 1000;
+      static const char *PH[] = {"BREATHE IN","HOLD","BREATHE OUT","HOLD"};
+      setRgb(ph == 2, ph == 0, ph == 1 || ph == 2);
+      frame("BREATHING");
+      int r = ph == 0 ? 8 + (t % 4000) * 22 / 4000
+            : ph == 2 ? 30 - (t % 4000) * 22 / 4000
+            : ph == 1 ? 30 : 8;
+      gfx->drawCircle(64, 56, r, BRIGHT);
+      gfx->drawCircle(64, 56, r > 2 ? r - 2 : r, MID);
+      centre(92, 2, AMBER, PH[ph]);
+      char b[8]; snprintf(b, sizeof(b), "%d", sec);
+      centre(112, 1, MID, b);
+    }
+    cachedMode = mode; uiDirty = false; return;
+  }
+
   if (!uiDirty && cachedMode == mode) return;
   char b[32];
   switch (mode) {
@@ -2030,6 +2124,8 @@ static void render(uint32_t now) {
           String line = scans[i].label;
           if (rfCur == 0) line += " c" + String(scans[i].channel) + " " + scans[i].rssi;
           else if (rfCur == 1 || rfCur == 5 || rfCur == 7 || rfCur == 9 || rfCur == 10) line += " " + String(scans[i].rssi);
+    else if (rfCur == 23 || rfCur == 24) line += " " + scans[i].bssid.substring(9);
+    else if (rfCur == 25 || rfCur == 26) line += " " + String(encName(scans[i].enc));
           centre(42 + row * 13, 1, i == rfListCur ? AMBER : BRIGHT,
                  (i == rfListCur ? ">" : " ") + line);
         }
@@ -2076,6 +2172,147 @@ static void adjustAlarm(int delta) {
   int total = wrap(alarmH * 60 + alarmM + delta, 1440);
   alarmH = total / 60; alarmM = total % 60; alarmFiredDay = -1; savePrefs();
 }
+
+// ---------- new RF tools ----------
+static String macStr(const eth_addr *m) {
+  char b[18];
+  snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X",
+           m->addr[0], m->addr[1], m->addr[2], m->addr[3], m->addr[4], m->addr[5]);
+  return String(b);
+}
+static void collectArp() {
+  for (int i = 0; i < ARP_TABLE_SIZE; i++) {
+    ip4_addr_t *ip; netif *nif; eth_addr *mac;
+    if (!etharp_get_entry(i, &ip, &nif, &mac) || !ip || !mac) continue;
+    char ib[16];
+    snprintf(ib, sizeof(ib), "%d.%d.%d.%d", ip4_addr1(ip), ip4_addr2(ip), ip4_addr3(ip), ip4_addr4(ip));
+    String ips = ib, ms = macStr(mac);
+    bool dup = false;
+    for (auto &e : scans) if (e.full == ips) dup = true;
+    if (!dup && ips != WiFi.localIP().toString())
+      scans.push_back({ips, ips, 0, 0, ms, 0});
+  }
+}
+static void runLanHosts(bool forWol) {
+  vibroStop();
+  scans.clear(); rfListCur = 0; rfStatus = "JOINING WIFI..."; uiDirty = true;
+  if (!joinWifi()) { uiDirty = true; return; }
+  IPAddress me = WiFi.localIP();
+  rfStatus = "SWEEPING LAN..."; frame(forWol ? "WAKE ON LAN" : "LAN HOSTS");
+  centre(56, 1, AMBER, "SWEEPING..."); flushGfx();
+  WiFiUDP udp; udp.begin(9);
+  // UDP to each host forces an ARP request; read cache in batches
+  for (int base = 1; base < 255; base += 16) {
+    for (int h = base; h < min(base + 16, 255); h++) {
+      IPAddress t(me[0], me[1], me[2], h);
+      udp.beginPacket(t, 9); udp.write((uint8_t)0); udp.endPacket();
+    }
+    delay(250);
+    collectArp();
+  }
+  udp.stop();
+  std::sort(scans.begin(), scans.end(),
+            [](const Scan &a, const Scan &b) { return a.full.length() < b.full.length() || (a.full.length() == b.full.length() && a.full < b.full); });
+  radioOff();
+  rfStatus = forWol ? "PICK HOST, CLICK=WAKE" : String("HOSTS: ") + (int)scans.size();
+  pulseVibro(45); uiDirty = true;
+}
+static void runWolSend() {
+  if (scans.empty() || rfListCur >= (int)scans.size()) { runLanHosts(true); return; }
+  String ms = scans[rfListCur].bssid;
+  uint8_t mac[6]; int got = 0;
+  for (int i = 0; i < 6; i++) {
+    mac[i] = strtol(ms.substring(i * 3, i * 3 + 2).c_str(), nullptr, 16); got++;
+  }
+  if (got != 6) { rfStatus = "BAD MAC"; uiDirty = true; return; }
+  rfStatus = "JOINING WIFI..."; uiDirty = true;
+  if (!joinWifi()) { uiDirty = true; return; }
+  IPAddress me = WiFi.localIP();
+  IPAddress bc(me[0], me[1], me[2], 255);
+  uint8_t pkt[102];
+  memset(pkt, 0xFF, 6);
+  for (int i = 0; i < 16; i++) memcpy(pkt + 6 + i * 6, mac, 6);
+  WiFiUDP udp; udp.begin(9);
+  for (int i = 0; i < 3; i++) {
+    udp.beginPacket(bc, 9); udp.write(pkt, 102); udp.endPacket();
+    udp.beginPacket(bc, 7); udp.write(pkt, 102); udp.endPacket();
+    delay(100);
+  }
+  udp.stop(); radioOff();
+  rfStatus = "MAGIC PKT SENT x3";
+  pulseVibro(60); uiDirty = true;
+}
+static const char *encName(int e) {
+  switch (e) {
+    case WIFI_AUTH_OPEN: return "OPEN!";
+    case WIFI_AUTH_WEP: return "WEP!";
+    case WIFI_AUTH_WPA_PSK: return "WPA";
+    case WIFI_AUTH_WPA2_PSK: return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/2";
+    case WIFI_AUTH_WPA3_PSK: return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/3";
+    case WIFI_AUTH_WAPI_PSK: return "WAPI";
+    default: return "OTHER";
+  }
+}
+static int encScore(int e) {  // lower = weaker
+  switch (e) {
+    case WIFI_AUTH_OPEN: return 0; case WIFI_AUTH_WEP: return 1;
+    case WIFI_AUTH_WPA_PSK: return 2; case WIFI_AUTH_WPA_WPA2_PSK: return 3;
+    case WIFI_AUTH_WPA2_PSK: return 4; case WIFI_AUTH_WPA2_WPA3_PSK: return 5;
+    case WIFI_AUTH_WPA3_PSK: return 6; default: return 3;
+  }
+}
+static void scanAllAps() {
+  scans.clear(); rfListCur = 0;
+  if (bleInit) NimBLEDevice::getAdvertising()->stop();
+  WiFi.mode(WIFI_STA); WiFi.disconnect();
+  int n = WiFi.scanNetworks(false, true);
+  lastWifi = max(n, 0);
+  for (int i = 0; i < n; i++) {
+    String ssid = WiFi.SSID(i);
+    if (!ssid.length()) ssid = "<HIDDEN>";
+    scans.push_back({ssid.substring(0, 12), ssid, WiFi.RSSI(i), WiFi.channel(i),
+                     WiFi.BSSIDstr(i), (int)WiFi.encryptionType(i)});
+  }
+  WiFi.scanDelete(); radioOff();
+}
+static void runApAudit() {
+  vibroStop(); rfStatus = "AUDITING APS..."; uiDirty = true;
+  scanAllAps();
+  std::sort(scans.begin(), scans.end(),
+            [](const Scan &a, const Scan &b) { return encScore(a.enc) < encScore(b.enc); });
+  int weak = 0;
+  for (auto &e : scans) if (encScore(e.enc) <= 1) weak++;
+  if ((int)scans.size() > 16) scans.resize(16);
+  rfStatus = String("WEAK APS: ") + weak;
+  pulseVibro(weak ? 120 : 45); uiDirty = true;
+}
+static void runEvilTwin() {
+  vibroStop(); rfStatus = "CHECKING TWINS..."; uiDirty = true;
+  scanAllAps();
+  std::vector<Scan> hits;
+  for (size_t i = 0; i < scans.size(); i++) {
+    for (size_t j = i + 1; j < scans.size(); j++) {
+      if (scans[i].full != scans[j].full) continue;
+      if (scans[i].bssid == scans[j].bssid) continue;
+      // same SSID, different BSSID: flag if security differs or it is ours
+      bool ours = false;
+      for (int k = 0; k < wifiCount; k++) if (wifiSsids[k] == scans[i].full) ours = true;
+      if (ours || scans[i].enc != scans[j].enc) {
+        String tag = ours ? "YOUR SSID x2!" : "SEC MISMATCH";
+        bool dup = false;
+        for (auto &h : hits) if (h.full == scans[i].full) dup = true;
+        if (!dup) hits.push_back({tag, scans[i].full, scans[j].rssi, scans[j].channel,
+                                  scans[j].bssid, scans[j].enc});
+      }
+    }
+  }
+  scans = hits; rfListCur = 0;
+  rfStatus = scans.empty() ? "NO TWINS FOUND" : String("SUSPECT: ") + (int)scans.size();
+  pulseVibro(scans.empty() ? 45 : 200); uiDirty = true;
+}
+
 static void runRfTool() {
   if (rfCur == 0) runWifiScan();
   else if (rfCur == 1 || rfCur == 22) runBleScan();
@@ -2099,6 +2336,10 @@ static void runRfTool() {
   else if (rfCur == 19) runIbeacon();
   else if (rfCur == 20) runChanBusy();
   else if (rfCur == 21) runCaptive();
+  else if (rfCur == 23) runLanHosts(false);
+  else if (rfCur == 24) runLanHosts(true);
+  else if (rfCur == 25) runApAudit();
+  else if (rfCur == 26) runEvilTwin();
 }
 static void startWifiPick() {
   frame("SCANNING WIFI"); centre(56, 1, BRIGHT, "PLEASE WAIT..."); flushGfx();
@@ -2153,7 +2394,7 @@ void setup() {
 // ---------- LED indicator system ----------
 // BL RGB (R=1 G=34 B=4 active-low), BR red (6 active-high). GPIO26 banned.
 static void ledUpdate(uint32_t now) {
-  if (mode == M_LEDTEST || mode == M_FLASH) return;
+  if (mode == M_LEDTEST || mode == M_FLASH || mode == M_SIMON || mode == M_BREATH) return;
   static uint32_t last = 0; static int lastState = -1;
   if (now - last < 100) return;
   last = now;
@@ -2249,6 +2490,25 @@ void loop() {
         if (subnetStep < 4) subnetOct[subnetStep] = constrain(subnetOct[subnetStep] - step * (rep ? 10 : 1), 0, 255);
         else subnetCidr = constrain(subnetCidr - step, 0, 32);
         break;
+      case M_UNIT: unitVal = constrain(unitVal - step * (rep ? 10 : 1), 0, 9999); break;
+      case M_RESIST: {
+        int mx = resistSel == 2 ? 7 : 10;
+        resistBand[resistSel] = wrap(resistBand[resistSel] - step, mx);
+        break;
+      }
+      case M_SIMON:
+        if (simonPhase == 2) {
+          int sym = dir == 0 ? 0 : 2;
+          simonLit = sym;
+          setRgb(sym == 0, false, sym == 2);
+          if (sym != simonSeq[simonPos]) { simonPhase = 3; pulseVibro(200); allLedsOff(); }
+          else if (++simonPos >= simonLen) {
+            if (simonLen < 32) simonSeq[simonLen++] = esp_random() % 3;
+            simonPhase = 1; simonShow = 0; simonLit = -1;
+            simonNextAt = now + 700; pulseVibro(50); allLedsOff();
+          }
+        }
+        break;
       case M_HEX: hexVal = constrain(hexVal - step * (rep ? 16 : 1), 0, 65535); break;
       case M_METRO: metroBpm = constrain(metroBpm - step * (rep ? 5 : 1), 30, 240); break;
       case M_MORSE:
@@ -2334,18 +2594,21 @@ void loop() {
           else if (rfCur == 12 && !scans.empty())
             rfStatus = scans[rfListCur].full.substring(0, 20);
           else if (rfCur == 16 && !scans.empty()) runDnsLookup();
-          else if (rfCur == 17 && !scans.empty() && !finderStage)
+          else if (rfCur == 24 && !scans.empty()) runWolSend();
+        else if (rfCur == 17 && !scans.empty() && !finderStage)
             runFinder(scans[rfListCur].bssid, scans[rfListCur].full);
           else runRfTool();
           break;
         case M_WIFI_DETAIL: runWifiScan(); mode = M_WIFI_DETAIL; break;
         case M_APPS: {
-          static const Mode adest[] = {M_CALC,M_SUBNET,M_HEX,M_FLASH,M_QR,M_POMO,M_AGENDA,M_APPS,M_BATGRAPH,M_TOTP,M_PASSGEN,M_DICE,M_METRO,M_MORSE,M_MOON,M_NAV,M_LEDTEST};
+          static const Mode adest[] = {M_CALC,M_SUBNET,M_HEX,M_FLASH,M_QR,M_POMO,M_AGENDA,M_APPS,M_BATGRAPH,M_TOTP,M_PASSGEN,M_DICE,M_METRO,M_MORSE,M_MOON,M_NAV,M_LEDTEST,M_UNIT,M_RESIST,M_SIMON,M_BREATH};
           if (appCur == 3) { ledcWrite(TFT_BL, 0); }
           if (appCur == 7) {
             sendGb("{\"t\":\"intent\",\"target\":\"activity\",\"action\":\"android.media.action.IMAGE_CAPTURE\",\"flags\":[\"FLAG_ACTIVITY_NEW_TASK\"]}");
             pulseVibro(60);
           }
+          if (appCur == 20) breathStart = 0;
+          if (appCur == 19) { simonPhase = 0; simonLit = -1; }
           mode = adest[appCur];
           break;
         }
@@ -2360,6 +2623,22 @@ void loop() {
           } else calcExpr += k;
           break;
         }
+        case M_UNIT: unitIdx = wrap(unitIdx + 1, 12); break;
+        case M_RESIST: resistSel = wrap(resistSel + 1, 3); break;
+        case M_SIMON:
+          if (simonPhase == 0 || simonPhase == 3) {
+            simonLen = 1; simonSeq[0] = esp_random() % 3;
+            simonPhase = 1; simonShow = 0; simonLit = -1; simonNextAt = now + 500;
+          } else if (simonPhase == 2) {
+            simonLit = 1; setRgb(false, true, false); digitalWrite(6, HIGH);
+            if (1 != simonSeq[simonPos]) { simonPhase = 3; pulseVibro(200); allLedsOff(); }
+            else if (++simonPos >= simonLen) {
+              if (simonLen < 32) simonSeq[simonLen++] = esp_random() % 3;
+              simonPhase = 1; simonShow = 0; simonLit = -1;
+              simonNextAt = now + 700; pulseVibro(50); allLedsOff();
+            }
+          }
+          break;
         case M_SUBNET: subnetStep = wrap(subnetStep + 1, 5); break;
         case M_POMO: pomoRun = !pomoRun; pomoLast = millis(); break;
         case M_CALL:
@@ -2459,7 +2738,7 @@ void loop() {
       else if (mode == M_CALC || mode == M_SUBNET || mode == M_HEX || mode == M_QR ||
                mode == M_POMO || mode == M_AGENDA || mode == M_BATGRAPH || mode == M_TOTP ||
                mode == M_PASSGEN || mode == M_DICE || mode == M_METRO || mode == M_MORSE ||
-               mode == M_MOON || mode == M_NAV || mode == M_LEDTEST) { metroRun = false; allLedsOff(); morseQuiz = false; mode = M_APPS; }
+               mode == M_MOON || mode == M_NAV || mode == M_LEDTEST || mode == M_UNIT || mode == M_RESIST || mode == M_SIMON || mode == M_BREATH) { metroRun = false; allLedsOff(); morseQuiz = false; mode = M_APPS; }
       else if (mode == M_APPS) mode = M_MENU;
       else if (mode == M_WIFI_DETAIL) mode = M_RF_RUN;
       else if (mode == M_RF_RUN) { mode = M_RF_MENU; setLeds(0); }
