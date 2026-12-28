@@ -1,10 +1,13 @@
-// DIONOS - Orion Watch CFW v3.0.2 (full integrated build)
+// DIONOS - Orion Watch CFW v3.0.4 (full build + GitHub HTTPUpdate pull OTA)
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <NetworkClientSecure.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <Update.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <Wire.h>
@@ -40,6 +43,9 @@ static constexpr uint8_t RTC_ADDR = 0x51;
 #define TX_UUID  "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 static const char *DEVICE_NAME = "CircuitMess Orion Watch";
 static const char *UK_TZ = "GMT0BST,M3.5.0/1,M10.5.0";
+// Replace <USER> and <REPO> with your public GitHub Releases firmware.bin URL
+static const char *OTA_URL =
+  "https://github.com/<USER>/<REPO>/releases/latest/download/firmware.bin";
 
 // Palette (RGB565)
 static constexpr uint16_t BG     = 0x0000;
@@ -171,12 +177,13 @@ static String rxBuf, lastRx = "<none>", rxHist[3];
 static int rxPackets = 0, lastScroll = -1, rxBytes = 0, rxChunks = 0;
 static uint32_t alertAt = 0;
 
-// Calibrated from 840 mV resting / 983 mV charging readings
+// Calibrated from 840 mV resting / 983 mV charging readings + median/wake filter
 static float battCal = 4.95f;
 static constexpr float USB_ADC_OFFSET_MV = 143.0f;
 static float smoothVolts = -1.0f;
 static float smoothMv = 840.0f;
 static int displayedPct = -1;
+static uint32_t lastWakeAt = 0;
 
 static String wxCond = "", wxLoc = "", musTrack = "", musArtist = "";
 static int wxTempC = 999, wxHum = -1, wxRain = -1;
@@ -205,6 +212,12 @@ static int morseLetter = 0, morseGuess = 0;
 
 static const char *encName(int e);
 static void flushGfx();
+static void radioOff();
+static bool joinWifi();
+static void pulseVibro(uint16_t ms);
+static void vibroStop();
+static void centre(int y, uint8_t size, uint16_t col, const String &txt);
+static void frame(const char *title);
 
 // ---------- small helpers ----------
 static int wrap(int v, int n) { return (v % n + n) % n; }
@@ -212,25 +225,38 @@ static uint8_t bin2bcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
 static int bcd2bin(uint8_t v) { return ((v >> 4) * 10) + (v & 0x0F); }
 static void applyTz() { setenv("TZ", UK_TZ, 1); tzset(); }
 
-static float readRawBattVolts() {
+static float readMedianBattVolts() {
+  uint16_t s[15];
+  for (int i = 0; i < 15; i++) {
+    s[i] = analogReadMilliVolts(BAT_ADC);
+    delayMicroseconds(200);
+  }
+  std::sort(s, s + 15);
   uint32_t sum = 0;
-  for (int i = 0; i < 32; i++) sum += analogReadMilliVolts(BAT_ADC);
-  float mv = sum / 32.0f;
-  smoothMv = smoothMv * 0.85f + mv * 0.15f;
-  if (digitalRead(CHRG_IN) == LOW) mv = max(0.0f, mv - USB_ADC_OFFSET_MV);
+  for (int i = 5; i < 10; i++) sum += s[i];
+  float mv = sum / 5.0f;
+
+  smoothMv = (smoothMv <= 0.0f) ? mv : (smoothMv * 0.90f + mv * 0.10f);
+  if (digitalRead(CHRG_IN) == LOW && digitalRead(USB_DETECT) == HIGH) {
+    mv = max(0.0f, mv - USB_ADC_OFFSET_MV);
+  }
   return (mv / 1000.0f) * battCal;
 }
 static float battVolts() {
   static uint32_t lastSample = 0;
   uint32_t now = millis();
+  if (lastWakeAt && (uint32_t)(now - lastWakeAt) < 1500 && smoothVolts > 0.0f) {
+    return smoothVolts;
+  }
   if (smoothVolts < 0.0f) {
-    smoothVolts = readRawBattVolts();
+    smoothVolts = readMedianBattVolts();
     lastSample = now;
     return smoothVolts;
   }
-  if (now - lastSample >= 500) {
+  if ((uint32_t)(now - lastSample) >= 2000) {
     lastSample = now;
-    smoothVolts = smoothVolts * 0.85f + readRawBattVolts() * 0.15f;
+    float v = readMedianBattVolts();
+    smoothVolts = smoothVolts * 0.90f + v * 0.10f;
   }
   return smoothVolts;
 }
@@ -248,7 +274,7 @@ static int battPct(float v) {
       break;
     }
   }
-  if (displayedPct < 0 || abs(raw - displayedPct) >= 2 || raw == 0 || raw == 100) displayedPct = raw;
+  if (displayedPct < 0 || abs(raw - displayedPct) >= 3 || raw == 0 || raw == 100) displayedPct = raw;
   return displayedPct;
 }
 
@@ -303,7 +329,9 @@ static uint32_t sleepSlices = 0;
 static bool wakeTouch(uint32_t now) {
   lastActivity = now;
   if (!screenSleeping) return false;
-  backlight(true); uiDirty = true;
+  backlight(true);
+  lastWakeAt = now;
+  uiDirty = true;
   if (advStoppedForSleep && bleInit && !bleConn) {
     NimBLEDevice::getAdvertising()->start();
     advStoppedForSleep = false;
@@ -321,6 +349,55 @@ static uint32_t canvasHash() {
 }
 static void flushGfx() { if (gfxReady) { canvas->flush(); fbHash = canvasHash(); } }
 static void flushIfDirty() { if (gfxReady && canvasHash() != fbHash) flushGfx(); }
+
+// ---------- GitHub HTTPUpdate pull OTA ----------
+static void runGitHubOta() {
+  vibroStop();
+  if (strstr(OTA_URL, "<USER>") || strstr(OTA_URL, "<REPO>")) {
+    rfStatus = "SET OTA_URL FIRST";
+    frame("GITHUB OTA"); centre(52, 1, WARN, "SET OTA_URL"); centre(68, 1, MID, "IN main.cpp"); flushGfx();
+    delay(1500); uiDirty = true; return;
+  }
+  frame("GITHUB OTA"); centre(42, 1, AMBER, "CONNECTING..."); centre(62, 1, MID, "KEEP POWER ON"); flushGfx();
+  if (!joinWifi()) { rfStatus = "OTA WIFI FAIL"; uiDirty = true; return; }
+
+  NetworkClientSecure client;
+  client.setInsecure();
+  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  httpUpdate.rebootOnUpdate(true);
+
+  int lastPct = -1;
+  httpUpdate.onProgress([&](int cur, int total) {
+    int pct = total > 0 ? (cur * 100) / total : 0;
+    if (pct == lastPct) return;
+    lastPct = pct;
+    frame("GITHUB OTA");
+    char b[24]; snprintf(b, sizeof(b), "DOWNLOAD %d%%", pct);
+    centre(44, 2, CYAN, b);
+    gfx->drawRect(14, 74, 100, 12, MID);
+    gfx->fillRect(15, 75, constrain(pct, 0, 98), 10, BRIGHT);
+    flushGfx();
+  });
+
+  frame("GITHUB OTA"); centre(52, 1, CYAN, "FETCHING .BIN..."); flushGfx();
+  t_httpUpdate_return ret = httpUpdate.update(client, OTA_URL);
+  radioOff();
+
+  frame("GITHUB OTA");
+  if (ret == HTTP_UPDATE_FAILED) {
+    rfStatus = "OTA ERR " + String(httpUpdate.getLastError());
+    centre(48, 1, WARN, "UPDATE FAILED");
+    centre(66, 1, MID, httpUpdate.getLastErrorString().substring(0, 20));
+    pulseVibro(150);
+  } else if (ret == HTTP_UPDATE_NO_UPDATES) {
+    rfStatus = "NO OTA UPDATE";
+    centre(56, 1, AMBER, "NO UPDATE");
+  } else {
+    rfStatus = "OTA OK";
+    centre(56, 1, BRIGHT, "REBOOTING...");
+  }
+  flushGfx(); delay(1500); uiDirty = true;
+}
 
 // ---------- futuristic drawing primitives ----------
 static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
@@ -527,7 +604,7 @@ static void playBootIntro() {
       }
       if (he > 250) {
         gfx->drawFastHLine(16, 84, 96, MID);
-        centre(92, 1, AMBER, "ORION WATCH v3.0.2");
+        centre(92, 1, AMBER, "ORION WATCH v3.0.4");
       }
       if (!buzzed) { pulseVibro(45); buzzed = true; }
     }
@@ -1314,14 +1391,14 @@ static void render(uint32_t now) {
   if (mode == M_REPLY)   { drawSciFiDeck(alertReply ? "REPLY" : "DISMISS ONLY", REPLIES, countOf(REPLIES), replyCur, 6, false, now); return; }
   if (mode == M_OPTIONS) {
     char calBuf[20]; snprintf(calBuf, sizeof(calBuf), "BAT CAL:%.2f", battCal);
-    static String optStrs[10]; static const char *optPtrs[10];
+    static String optStrs[11]; static const char *optPtrs[11];
     optStrs[0] = "WIFI SETUP"; optStrs[1] = String("SAVED:") + wifiCount;
     optStrs[2] = String("AUTO NTP:") + (autoNtp ? "ON" : "OFF"); optStrs[3] = String("VIB:") + (vibOn ? "ON" : "OFF");
     optStrs[4] = String("VIB STR:") + VIB_STR_L[vibStr]; optStrs[5] = String("BRIGHT:") + BRIGHT_L[brightIdx];
     optStrs[6] = String("SLEEP:") + AUTO_OFF_L[autoOffIdx]; optStrs[7] = calBuf;
-    optStrs[8] = "REBOOT WATCH"; optStrs[9] = "SLEEP NOW";
-    for (int i = 0; i < 10; i++) optPtrs[i] = optStrs[i].c_str();
-    drawSciFiDeck("OPTIONS", optPtrs, 10, optCur, 7, false, now); return;
+    optStrs[8] = "OTA UPDATE"; optStrs[9] = "REBOOT WATCH"; optStrs[10] = "SLEEP NOW";
+    for (int i = 0; i < 11; i++) optPtrs[i] = optStrs[i].c_str();
+    drawSciFiDeck("OPTIONS", optPtrs, 11, optCur, 7, false, now); return;
   }
   if (mode == M_RF_MENU) {
     if (cachedMode != M_RF_MENU && rfJumpDescOnEnter) {
@@ -1835,7 +1912,7 @@ void loop() {
       case M_MENU: menuCur = wrap(menuCur + step, countOf(MENU)); break;
       case M_CLOCKS: clockCur = wrap(clockCur + step, countOf(CLOCKS)); break;
       case M_RF_MENU: rfCur = wrap(rfCur + step, countOf(RF)); break;
-      case M_OPTIONS: optCur = wrap(optCur + step, 10); break;
+      case M_OPTIONS: optCur = wrap(optCur + step, 11); break;
       case M_REPLY: replyCur = wrap(replyCur + step, countOf(REPLIES)); break;
       case M_ALERTS: alertsPage = wrap(alertsPage + step, 2); alertShownAt = now; break;
       case M_APPS: appCur = wrap(appCur + step, countOf(APPS)); break;
@@ -1948,7 +2025,8 @@ void loop() {
           else if (optCur == 5) { brightIdx = wrap(brightIdx + 1, 4); savePrefs(); backlight(true); }
           else if (optCur == 6) { autoOffIdx = wrap(autoOffIdx + 1, 4); savePrefs(); }
           else if (optCur == 7) { battCal += 0.05f; if (battCal > 5.50f) battCal = 4.00f; savePrefs(); }
-          else if (optCur == 8) { pulseVibro(60); delay(80); ESP.restart(); }
+          else if (optCur == 8) { runGitHubOta(); }
+          else if (optCur == 9) { pulseVibro(60); delay(80); ESP.restart(); }
           else { pulseVibro(80); delay(100); vibroWrite(false); backlight(false); mode = M_WATCH; }
           break;
         default: break;
