@@ -1,4 +1,4 @@
-// DIONOS - Orion Watch CFW v3.0.4 (fixed rainHud + GitHub HTTPUpdate pull OTA)
+// DIONOS - Orion Watch CFW v3.0.6 (laser boot intro + Wi-Fi pass UI + GitHub HTTPUpdate OTA)
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <ESPmDNS.h>
@@ -341,10 +341,63 @@ static void rainHud(int y, float, uint32_t now) {
   gfx->setTextSize(1); gfx->setTextColor(MID, BG); gfx->setCursor(66, y + 17); gfx->print(wxLoc.substring(0, 9));
 }
 
+// ---------- vector laser boot intro (~5s, clean S margin) ----------
 static void playBootIntro() {
   backlight(true);
-  frame("DIONOS"); centre(56, 2, BRIGHT, "v3.0.4"); centre(82, 1, AMBER, "ORION WATCH");
-  flushGfx(); pulseVibro(45); delay(1200);
+  struct Seg { uint8_t x0, y0, x1, y1; };
+  static const Seg STROKES[] = {
+    {14,51, 14,73}, {14,51, 22,51}, {22,51, 26,56}, {26,56, 26,68}, {26,68, 22,73}, {22,73, 14,73},
+    {33,51, 39,51}, {36,51, 36,73}, {33,73, 39,73},
+    {49,51, 55,51}, {55,51, 58,55}, {58,55, 58,69}, {58,69, 55,73}, {55,73, 49,73}, {49,73, 46,69}, {46,69, 46,55}, {46,55, 49,51},
+    {65,73, 65,51}, {65,51, 77,73}, {77,73, 77,51},
+    {87,51, 93,51}, {93,51, 96,55}, {96,55, 96,69}, {96,69, 93,73}, {93,73, 87,73}, {87,73, 84,69}, {84,69, 84,55}, {84,55, 87,51},
+    {114,55,111,51}, {111,51,106,51}, {106,51,103,55}, {103,55,103,59}, {103,59,113,63}, {113,63,114,69}, {114,69,111,73}, {111,73,106,73}, {106,73,103,69}
+  };
+  static const int NUM_SEGS = sizeof(STROKES) / sizeof(STROKES[0]);
+  const uint32_t traceMs = 3600, holdMs = 1400, totalMs = traceMs + holdMs;
+  const int emitterX = 64, emitterY = 122;
+  uint32_t t0 = millis(); bool buzzed = false;
+
+  while (millis() - t0 < totalMs) {
+    uint32_t el = millis() - t0;
+    gfx->fillScreen(BG);
+    for (int y = 20; y < 110; y += 16) gfx->drawFastHLine(6, y, 116, 0x0080);
+
+    if (el < traceMs) {
+      float f = (float)el / (float)traceMs * NUM_SEGS;
+      int done = (int)f; float frac = f - done;
+      for (int i = 0; i < done && i < NUM_SEGS; i++) {
+        gfx->drawLine(STROKES[i].x0, STROKES[i].y0, STROKES[i].x1, STROKES[i].y1, MID);
+        gfx->drawLine(STROKES[i].x0, STROKES[i].y0 - 1, STROKES[i].x1, STROKES[i].y1 - 1, BRIGHT);
+      }
+      if (done < NUM_SEGS) {
+        const Seg &s = STROKES[done];
+        int tx = s.x0 + (int)((s.x1 - s.x0) * frac);
+        int ty = s.y0 + (int)((s.y1 - s.y0) * frac);
+        gfx->drawLine(s.x0, s.y0, tx, ty, BRIGHT);
+        gfx->drawLine(emitterX - 1, emitterY, tx, ty, WARN);
+        gfx->drawLine(emitterX, emitterY, tx, ty, AMBER);
+        gfx->drawLine(emitterX + 1, emitterY, tx, ty, WARN);
+        gfx->fillCircle(tx, ty, 3, AMBER);
+        gfx->drawPixel(tx, ty, 0xFFFF);
+        gfx->drawPixel(tx + ((el * 7) % 7) - 3, ty + ((el * 5) % 5) - 2, AMBER);
+        gfx->drawPixel(tx + ((el * 3) % 9) - 4, ty - ((el * 4) % 6), 0xFFFF);
+      }
+    } else {
+      uint32_t he = el - traceMs;
+      uint16_t mainCol = (he < 220) ? 0xFFFF : (he < 550 ? AMBER : BRIGHT);
+      for (int i = 0; i < NUM_SEGS; i++) {
+        gfx->drawLine(STROKES[i].x0, STROKES[i].y0 + 1, STROKES[i].x1, STROKES[i].y1 + 1, DIM);
+        gfx->drawLine(STROKES[i].x0, STROKES[i].y0, STROKES[i].x1, STROKES[i].y1, mainCol);
+      }
+      if (he > 250) {
+        gfx->drawFastHLine(16, 84, 96, MID);
+        centre(92, 1, AMBER, "ORION WATCH v3.0.6");
+      }
+      if (!buzzed) { pulseVibro(45); buzzed = true; }
+    }
+    flushGfx(); delay(35);
+  }
 }
 
 static int daysFromCivil(int y, int m, int d) {
@@ -703,12 +756,52 @@ static void render(uint32_t now) {
     frame("SELECT WIFI");
     for (int i = 0; i < min(5, (int)scans.size()); i++) {
       gfx->setTextSize(1); gfx->setTextColor(i == wifiCur ? AMBER : BRIGHT, BG);
-      gfx->setCursor(12, 28 + i * 16); gfx->print(scans[i].label);
+      gfx->setCursor(10, 26 + i * 16);
+      gfx->print(scans[i].label);
+      gfx->setTextColor(MID, BG);
+      gfx->setCursor(92, 26 + i * 16);
+      gfx->print(scans[i].rssi);
     }
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_WIFI_PASS) {
-    frame("PASS ENTRY"); centre(36, 1, MID, selectedSsid.substring(0, 16)); centre(64, 2, AMBER, String(PASS_CHARS[passCur]));
+    frame("PASS ENTRY");
+    gfx->setTextSize(1);
+    gfx->setTextColor(MID, BG);
+    gfx->setCursor(8, 24);
+    gfx->print(selectedSsid.substring(0, 18));
+
+    String shown = enteredPass.length() > 18 ? enteredPass.substring(enteredPass.length() - 18) : enteredPass;
+    gfx->fillRect(8, 38, 112, 16, CARD);
+    gfx->drawRect(8, 38, 112, 16, MID);
+    gfx->setTextColor(BRIGHT, CARD);
+    gfx->setCursor(12, 42);
+    gfx->print(shown.length() ? shown : "<empty>");
+
+    String curLabel;
+    uint16_t curCol = AMBER;
+    if (passCur == PASS_DEL) { curLabel = "[DEL]"; curCol = WARN; }
+    else if (passCur == PASS_OK) { curLabel = "[OK / SAVE]"; curCol = BRIGHT; }
+    else if (PASS_CHARS[passCur] == ' ') { curLabel = "[SPACE]"; curCol = CYAN; }
+    else { curLabel = String("'") + PASS_CHARS[passCur] + "'"; }
+    centre(64, 2, curCol, curLabel);
+
+    int prevIdx = wrap(passCur - 1, PASS_TOTAL);
+    int nextIdx = wrap(passCur + 1, PASS_TOTAL);
+    auto slotName = [](int i) -> String {
+      if (i == PASS_DEL) return "DEL";
+      if (i == PASS_OK) return "OK";
+      if (PASS_CHARS[i] == ' ') return "SPC";
+      return String(PASS_CHARS[i]);
+    };
+    gfx->setTextSize(1);
+    gfx->setTextColor(DIM, BG);
+    gfx->setCursor(14, 92); gfx->print(slotName(prevIdx));
+    gfx->setCursor(96, 92); gfx->print(slotName(nextIdx));
+
+    char posBuf[24];
+    snprintf(posBuf, sizeof(posBuf), "LEN:%d  %d/%d", (int)enteredPass.length(), passCur + 1, PASS_TOTAL);
+    centre(114, 1, MID, posBuf);
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_WIFI_SAVED) {
@@ -717,7 +810,11 @@ static void render(uint32_t now) {
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_WIFI_DETAIL && !scans.empty()) {
-    frame("WIFI DETAIL"); Scan &e = scans[rfListCur]; centre(40, 1, AMBER, e.full); centre(62, 1, BRIGHT, encName(e.enc));
+    frame("WIFI DETAIL"); Scan &e = scans[rfListCur];
+    centre(34, 1, AMBER, e.full.substring(0, 18));
+    centre(54, 1, BRIGHT, encName(e.enc));
+    char b[28]; snprintf(b, sizeof(b), "CH:%d  %d dBm", e.channel, e.rssi);
+    centre(74, 1, CYAN, b);
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_RF_RUN) {
@@ -857,7 +954,7 @@ void loop() {
     else if (!wasSleeping) {
       pulseVibro(20);
       if (mode == M_TIMER || mode == M_STOPWATCH || mode == M_ALARM) mode = M_CLOCKS;
-      else if (mode == M_CLOCKS) mode = M_MENU;
+      else if (mode == M_CLOCKS || mode == M_OPTIONS) mode = M_MENU;
       else if (mode == M_WIFI_PASS) mode = M_WIFI_PICK;
       else if (mode == M_WIFI_PICK || mode == M_WIFI_SAVED) mode = M_OPTIONS;
       else if (mode == M_REPLY) { mode = M_ALERTS; alertShownAt = now; }
