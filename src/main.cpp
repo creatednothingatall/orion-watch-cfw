@@ -1,4 +1,4 @@
-// DIONOS - Orion Watch CFW v3.1.0 (date watch face + colored icons + RF list-first + LEDs + OTA)
+// DIONOS - Orion Watch CFW v3.1.1 (fixed SPI pins + date watch face + colored icons + RF list-first + LEDs + OTA)
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -27,7 +27,7 @@
 #include <vector>
 
 #ifndef FW_VERSION
-#define FW_VERSION "3.1.0"
+#define FW_VERSION "3.1.1"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -58,7 +58,7 @@ static const char *OTA_URL =
 static constexpr uint16_t BG = 0x0000, BRIGHT = 0x07E0, MID = 0x0540;
 static constexpr uint16_t DIM = 0x0200, AMBER = 0xFD20, CYAN = 0x07FF, WARN = 0xF800;
 
-static Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, GFX_NOT_DEFINED, TFT_MOSI, TFT_SCK, GFX_NOT_DEFINED);
+static Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, GFX_NOT_DEFINED, TFT_SCK, TFT_MOSI, GFX_NOT_DEFINED);
 static Arduino_GFX *tft = new Arduino_ST7735(bus, TFT_RST, 1, true, 128, 128, 0, 32, 0, 32);
 static Arduino_Canvas *canvas = new Arduino_Canvas(128, 128, tft);
 static Arduino_GFX *gfx = canvas;
