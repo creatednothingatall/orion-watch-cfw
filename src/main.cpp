@@ -1068,7 +1068,7 @@ static float jsonNum(const String &j, const char *key, float dflt) {
 }
 static void sendGb(const String &msg) {
   if (!bleConn || !txChar) return;
-  String m = msg + "\n";
+  String m = msg + "\r\n";  // Gadgetbridge strips CRLF; LF alone loses the last char
   // Default BLE MTU only carries 20 bytes per notification; anything longer
   // arrived truncated ("Unterminated object"). Chunk it, Gadgetbridge
   // reassembles by line.
