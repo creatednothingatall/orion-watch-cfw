@@ -160,7 +160,7 @@ static int replyCur = 0;
 static const char *REPLIES[] = {"OK","YES","NO","ON MY WAY","CALL YOU LATER","DISMISS"};
 static String calcExpr = "", calcResult = "";
 static int calcCur = 0;
-static const char CALC_KEYS[] = "0123456789.+-*/=C";
+static const char CALC_KEYS[] = "789/456*123-0.<+C%=";  // 4x5 grid, left-to-right, top-to-bottom
 static int subnetOct[4] = {192,168,1,1}, subnetCidr = 24, subnetStep = 0;
 static long hexVal = 255;
 static bool pomoRun = false, pomoBreak = false;
@@ -242,7 +242,15 @@ static bool wakeTouch(uint32_t now) {
   return true;
 }
 
-static void flushGfx() { if (gfxReady) canvas->flush(); }
+static uint32_t fbHash = 0;
+static uint32_t canvasHash() {
+  uint16_t *fb = canvas->getFramebuffer();
+  if (!fb) return 0;
+  uint32_t h = 2166136261UL;
+  for (int i = 0; i < 128 * 128; i += 4) { h ^= fb[i]; h *= 16777619UL; }
+  return h;
+}
+static void flushGfx() { if (gfxReady) { canvas->flush(); fbHash = canvasHash(); } }
 
 // ---------- drawing ----------
 static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
@@ -324,10 +332,9 @@ static void rainHud(int y, float v) {
   else snprintf(b, sizeof(b), "--C");
   gfx->setTextSize(2); gfx->setTextColor(AMBER, BG);
   gfx->setCursor(66, y); gfx->print(b);
-  int pct = battPct(v);
-  snprintf(b, sizeof(b), "BAT %d%%", pct);
-  gfx->setTextSize(1); gfx->setTextColor(pct <= 20 ? WARN : MID, BG);
-  gfx->setCursor(66, y + 17); gfx->print(b);
+  (void)v;
+  gfx->setTextSize(1); gfx->setTextColor(MID, BG);
+  gfx->setCursor(66, y + 17); gfx->print(wxLoc.substring(0, 9));
 }
 
 // ---------- RTC / time ----------
@@ -912,6 +919,7 @@ static double calcEval(const String &e) {
   auto apply = [&]() {
     if (op == '+') acc += cur; else if (op == '-') acc -= cur;
     else if (op == '*') acc *= cur; else if (op == '/') acc = cur ? acc / cur : 0;
+    else if (op == '%') acc = cur ? fmod(acc, cur) : 0;
   };
   for (int i = 0; i <= (int)e.length(); i++) {
     char c = i < (int)e.length() ? e[i] : '+';
@@ -1308,14 +1316,77 @@ static int wrapText(int y, int maxLines, uint16_t col, String txt) {
 }
 
 // ---------- watch face ----------
+static void statIcons() {
+  // Only enabled things get an icon, centred as a row.
+  struct Ico { int kind; uint16_t col; };
+  Ico list[8]; int n = 0;
+  if (bleConn) list[n++] = {0, BRIGHT};                    // bluetooth
+  if (WiFi.status() == WL_CONNECTED) list[n++] = {1, BRIGHT};  // wifi
+  if (alarmOn) list[n++] = {2, AMBER};                     // bell
+  if (timerRun) list[n++] = {3, AMBER};                    // clock
+  if (vibOn) list[n++] = {4, MID};                         // vibration
+  if (digitalRead(CHRG_IN) == LOW) list[n++] = {5, AMBER}; // charging bolt
+  if (musPlaying) list[n++] = {6, BRIGHT};                 // music
+  if (autoNtp && wifiCount) list[n++] = {7, MID};          // auto sync
+  gfx->fillRect(6, 107, 116, 16, BG);
+  int x0 = 64 - (n * 18 - 6) / 2;
+  for (int i = 0; i < n; i++) {
+    int x = x0 + i * 18, y = 115; uint16_t c = list[i].col;
+    switch (list[i].kind) {
+      case 0:  // bluetooth rune
+        gfx->drawLine(x, y - 6, x, y + 6, c);
+        gfx->drawLine(x, y - 6, x + 4, y - 3, c); gfx->drawLine(x + 4, y - 3, x - 3, y + 2, c);
+        gfx->drawLine(x, y + 6, x + 4, y + 3, c); gfx->drawLine(x + 4, y + 3, x - 3, y - 2, c);
+        break;
+      case 1:  // wifi fan
+        gfx->fillCircle(x, y + 4, 1, c);
+        for (int r = 4; r <= 8; r += 4)
+          for (float a = -2.35f; a <= -0.79f; a += 0.18f)
+            gfx->drawPixel(x + cosf(a) * r, y + 4 + sinf(a) * r, c);
+        break;
+      case 2:  // bell
+        gfx->fillCircle(x, y - 2, 4, c); gfx->fillRect(x - 5, y - 2, 11, 4, c);
+        gfx->fillCircle(x, y + 5, 2, c); gfx->drawPixel(x, y - 7, c);
+        break;
+      case 3:  // clock
+        gfx->drawCircle(x, y, 6, c);
+        gfx->drawLine(x, y, x, y - 4, c); gfx->drawLine(x, y, x + 3, y + 1, c);
+        break;
+      case 4:  // vibration
+        gfx->drawRect(x - 2, y - 5, 5, 11, c);
+        gfx->drawLine(x - 6, y - 3, x - 5, y, c); gfx->drawLine(x - 5, y, x - 6, y + 3, c);
+        gfx->drawLine(x + 6, y - 3, x + 5, y, c); gfx->drawLine(x + 5, y, x + 6, y + 3, c);
+        break;
+      case 5:  // bolt
+        gfx->fillTriangle(x + 2, y - 7, x - 4, y + 1, x, y + 1, c);
+        gfx->fillTriangle(x, y, x + 4, y, x - 2, y + 7, c);
+        break;
+      case 6:  // music note
+        gfx->fillCircle(x - 2, y + 4, 3, c);
+        gfx->drawLine(x + 1, y + 4, x + 1, y - 6, c);
+        gfx->drawLine(x + 1, y - 6, x + 5, y - 4, c);
+        break;
+      case 7:  // sync arrows
+        gfx->drawCircle(x, y, 5, c);
+        gfx->fillRect(x - 1, y - 7, 7, 4, BG);
+        gfx->fillTriangle(x + 5, y - 7, x + 2, y - 3, x + 7, y - 3, c);
+        break;
+    }
+  }
+}
+
 static void drawWatch(struct tm *t, float vbat) {
   static int lastMin = -1, lastPct = -1;
-  static bool lastBle = false, lastSync = false;
+  static int lastIconKey = -1;
   bool full = uiDirty || cachedMode != M_WATCH;
   int pct = battPct(vbat);
   bool timeCh = full || t->tm_min != lastMin;
   bool battCh = full || pct != lastPct;
-  bool footCh = full || bleConn != lastBle || timeSynced != lastSync;
+  int iconKey = (bleConn ? 1 : 0) | (WiFi.status() == WL_CONNECTED ? 2 : 0) |
+                (alarmOn ? 4 : 0) | (timerRun ? 8 : 0) | (vibOn ? 16 : 0) |
+                (digitalRead(CHRG_IN) == LOW ? 32 : 0) | (musPlaying ? 64 : 0) |
+                ((autoNtp && wifiCount) ? 128 : 0);
+  bool footCh = full || iconKey != lastIconKey;
   if (!timeCh && !battCh && !footCh) return;
   if (full) {
     static const char *DAYS[] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
@@ -1334,17 +1405,7 @@ static void drawWatch(struct tm *t, float vbat) {
     lastMin = t->tm_min;
   }
   if (battCh || timeCh) { rainHud(75, vbat); lastPct = pct; }
-  if (footCh) {
-    if (wxTempC != 999)
-      snprintf(buf, sizeof(buf), "%s %s", bleConn ? "LINK" : "SCAN", wxLoc.substring(0, 12).c_str());
-    else
-      snprintf(buf, sizeof(buf), "%s %s%s CLK:MENU",
-               timeSynced ? (rtcOk ? "RTC" : "NTP") : "LOC",
-               bleConn ? "LINK" : "SCAN", (timerRun || alarmOn) ? "*" : "");
-    gfx->fillRect(6, 109, 116, 12, BG);
-    centre(111, 1, MID, buf);
-    lastBle = bleConn; lastSync = timeSynced;
-  }
+  if (footCh) { statIcons(); lastIconKey = iconKey; }
   cachedMode = M_WATCH; cachedVolts = vbat; uiDirty = false;
 }
 
@@ -1470,10 +1531,17 @@ static void render(uint32_t now) {
     }
     frame(APPS[appCur]);
     if (mode == M_CALC) {
-      centre(30, 1, BRIGHT, calcExpr.length() ? calcExpr.substring(max(0, (int)calcExpr.length() - 18)) : "0");
-      centre(46, 2, AMBER, calcResult.length() ? calcResult : " ");
-      centre(78, 2, BRIGHT, String("[ ") + CALC_KEYS[calcCur] + " ]");
-      centre(108, 1, MID, "L/R:KEY CLK:ENTER");
+      centre(24, 1, BRIGHT, calcExpr.length() ? calcExpr.substring(max(0, (int)calcExpr.length() - 18)) : "0");
+      centre(36, 1, AMBER, calcResult.length() ? String("= ") + calcResult : " ");
+      for (int i = 0; i < 19; i++) {
+        int cx = 8 + (i % 4) * 29, cy = 50 + (i / 4) * 14;
+        int cw = (i == 18) ? 56 : 27;  // '=' is double-width, bottom right
+        bool sel = i == calcCur;
+        gfx->fillRect(cx, cy, cw, 12, sel ? DIM : BG);
+        gfx->drawRect(cx, cy, cw, 12, sel ? AMBER : MID);
+        gfx->setTextSize(1); gfx->setTextColor(sel ? AMBER : BRIGHT, sel ? DIM : BG);
+        gfx->setCursor(cx + cw / 2 - 3, cy + 2); gfx->print(CALC_KEYS[i]);
+      }
     } else if (mode == M_SUBNET) {
       snprintf(b, sizeof(b), "%d.%d.%d.%d/%d", subnetOct[0], subnetOct[1], subnetOct[2], subnetOct[3], subnetCidr);
       centre(28, 1, AMBER, b);
@@ -2163,8 +2231,8 @@ void loop() {
           break;
         }
         case M_CALC: {
-          char k = CALC_KEYS[calcCur];
           if (k == 'C') { calcExpr = ""; calcResult = ""; }
+          else if (k == '<') { if (calcExpr.length()) calcExpr.remove(calcExpr.length() - 1); }
           else if (k == '=') {
             double r = calcEval(calcExpr);
             char rb[24]; snprintf(rb, sizeof(rb), "%g", r);
@@ -2286,11 +2354,10 @@ void loop() {
   }
 
   if (now - lastTick >= 90) {
-    bool wasDirty = uiDirty;
     render(now); lastTick = now;
-    if (wasDirty || mode == M_WATCH || mode == M_ALERTS || mode == M_TIMER ||
-        mode == M_STOPWATCH || mode == M_POMO || mode == M_TOTP || mode == M_RF_RUN)
-      flushGfx();
+    // Flush whenever the canvas actually changed, whatever drew it:
+    // buttons, timers, hover descriptions, BLE events, anything.
+    if (canvasHash() != fbHash) flushGfx();
   }
   // Light sleep, safe version: NEVER while BLE is connected (forcing sleep
   // under NimBLE's host task is what panicked ~2min in). Only when the
