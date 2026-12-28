@@ -119,6 +119,7 @@ static bool timerRun = false, swRun = false, alarmOn = false;
 static uint32_t timerRemain = 300000, timerLast = 0, swElapsed = 0, swLap = 0, swLast = 0;
 static int alarmH = 7, alarmM = 0, alarmFiredDay = -1;
 static bool ringing = false, ringingDrawn = false;
+static uint32_t ledNotifyUntil = 0;
 static String ringingLabel;
 static uint32_t ringEndAt = 0, nextRingAt = 0;
 
@@ -225,7 +226,7 @@ static void ledsInit() {
 static void allLedsOff() {
   digitalWrite(6, LOW);
   digitalWrite(34, HIGH); digitalWrite(1, HIGH); digitalWrite(4, HIGH);
-  pinMode(33, INPUT); pinMode(45, INPUT); pinMode(26, INPUT);
+  pinMode(33, INPUT); pinMode(45, INPUT);  // GPIO26 NEVER touched: flash bus
 }
 static const int BL_DUTY[] = {205, 150, 80, 0};  // active-low, 0 = full bright
 static void backlight(bool on) {
@@ -1119,6 +1120,7 @@ static bool syncNtp(bool show) {
 
 // ---------- BLE UART ----------
 static void pushAlert(const String &title, const String &body) {
+  ledNotifyUntil = millis() + 4000;
   alerts[2] = alerts[1]; alerts[1] = alerts[0];
   alerts[0] = {title.length() ? title : "ALERT", body};
   alertAt = millis(); lastScroll = -1;
@@ -1278,12 +1280,11 @@ static void startRinging(uint32_t now, const char *label) {
   ringEndAt = now + 15000; nextRingAt = now;
   wakeTouch(now);
   vibroWrite(true); vibroOffAt = now + 400;  // timer ignores VIB toggle
-  setRgb(true, false, false);
   uiDirty = true;
 }
 static void stopRinging() {
   ringing = false; vibroWrite(false); vibroOffAt = 0;
-  setRgb(false, false, false); uiDirty = true;
+  uiDirty = true;
 }
 static void updateClocks(uint32_t now) {
   if (timerRun) {
@@ -1714,11 +1715,9 @@ static void render(uint32_t now) {
       {"33 LOW",      {0,1,1,1,0,-1,-1}},
       {"45 HIGH",     {0,1,1,1,-1,1,-1}},
       {"45 LOW",      {0,1,1,1,-1,0,-1}},
-      {"26 HIGH",     {0,1,1,1,-1,-1,1}},
-      {"26 LOW",      {0,1,1,1,-1,-1,0}},
     };
     static const int PINS[7] = {6, 34, 1, 4, 33, 45, 26};
-    int idx = (now / 2500) % 11;
+    int idx = (now / 2500) % 9;
     static int lastIdx = -1;
     if (!uiDirty && cachedMode == mode && idx == lastIdx) return;
     for (int i = 0; i < 7; i++) {
@@ -1727,7 +1726,7 @@ static void render(uint32_t now) {
     }
     frame("LED TEST 3");
     centre(40, 2, AMBER, T[idx].name);
-    char buf[16]; snprintf(buf, sizeof(buf), "STEP %d/11", idx + 1);
+    char buf[16]; snprintf(buf, sizeof(buf), "STEP %d/9", idx + 1);
     centre(72, 1, BRIGHT, buf);
     centre(104, 1, MID, "BACK: APPS");
     lastIdx = idx; cachedMode = mode; uiDirty = false; return;
@@ -2123,12 +2122,58 @@ void setup() {
   uiDirty = true; render(millis()); flushGfx();
 }
 
+// ---------- LED indicator system ----------
+// BL RGB (R=1 G=34 B=4 active-low), BR red (6 active-high). GPIO26 banned.
+static void ledUpdate(uint32_t now) {
+  if (mode == M_LEDTEST || mode == M_FLASH) return;
+  static uint32_t last = 0; static int lastState = -1;
+  if (now - last < 100) return;
+  last = now;
+  bool charging = digitalRead(CHRG_IN) == LOW;
+  bool usb = digitalRead(USB_DETECT) == HIGH;
+  int pct = battPct(battVolts());
+  bool r = false, g = false, b = false, br = false;
+  uint32_t ph = now % 2000;
+  if (ringing || mode == M_CALL) {            // call / timer ringing
+    bool on = (now % 500) < 250;
+    r = on; br = !on;
+  } else if (now < ledNotifyUntil) {          // new notification
+    bool on = (now % 600) < 300;
+    r = on; b = on;                            // purple pulse
+  } else if (mode == M_RF_RUN) {              // RF tool active
+    g = b = (now % 800) < 400;                 // cyan blink
+    br = true;                                 // BR red solid: transmitting/scanning
+  } else if (charging) {                      // charging: amber slow pulse
+    r = g = ph < 1200;
+  } else if (usb) {                           // plugged in, full: green solid
+    g = true;
+  } else if (pct <= 15) {                     // low battery: BR red double blink
+    br = ph < 150 || (ph >= 300 && ph < 450);
+  } else if (timerRun || pomoRun || metroRun) { // running app: white heartbeat
+    r = g = b = (now % 1000) < 120;
+  } else if (musPlaying) {                    // music: cyan slow pulse
+    g = b = ph < 1000;
+  } else if (screenSleeping && bleConn) {     // asleep + phone linked: blue blink
+    b = (now % 4000) < 200;
+  } else if (screenSleeping && WiFi.status() == WL_CONNECTED) {
+    g = (now % 4000) < 200;                    // asleep + wifi: green blink
+  } else if (screenSleeping && pct <= 30) {
+    br = (now % 4000) < 200;                   // asleep, battery getting low
+  }
+  int state = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (br ? 8 : 0);
+  if (state == lastState) return;
+  lastState = state;
+  setRgb(r, g, b);
+  digitalWrite(6, br ? HIGH : LOW);
+}
+
 void loop() {
   uint32_t now = millis();
   if (vibroOffAt && (int32_t)(now - vibroOffAt) >= 0) {
     vibroWrite(false); vibroOffAt = 0;
   }
   updateClocks(now);
+  ledUpdate(now);
   if (metroRun && mode == M_METRO && (int32_t)(now - metroNext) >= 0) {
     pulseVibro(35);
     metroNext = now + 60000 / metroBpm;
