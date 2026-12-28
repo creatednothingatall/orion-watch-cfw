@@ -57,14 +57,14 @@ static Preferences prefs;
 
 enum Mode { M_WATCH, M_MENU, M_TIME, M_WIFI_PICK, M_WIFI_PASS, M_SYS,
             M_RF_MENU, M_RF_RUN, M_ALERTS, M_OPTIONS, M_CLOCKS,
-            M_TIMER, M_STOPWATCH, M_ALARM, M_PHONE, M_WIFI_DETAIL, M_REPLY, M_APPS, M_CALC, M_SUBNET, M_HEX, M_FLASH, M_QR, M_POMO, M_AGENDA, M_BATGRAPH, M_CALL, M_TOTP, M_PASSGEN, M_DICE, M_METRO, M_MORSE, M_MOON, M_NAV, M_WIFI_SAVED };
+            M_TIMER, M_STOPWATCH, M_ALARM, M_PHONE, M_WIFI_DETAIL, M_REPLY, M_APPS, M_CALC, M_SUBNET, M_HEX, M_FLASH, M_QR, M_POMO, M_AGENDA, M_BATGRAPH, M_CALL, M_TOTP, M_PASSGEN, M_DICE, M_METRO, M_MORSE, M_MOON, M_NAV, M_WIFI_SAVED, M_LEDTEST };
 static Mode mode = M_WATCH, cachedMode = (Mode)-1;
 static bool uiDirty = true, screenSleeping = false, gfxReady = false;
 static uint32_t lastActivity = 0, lastTick = 0, vibroOffAt = 0;
 
 static const char *MENU[] = {"CLOCKS","MUSIC","APPS","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","FIND PHONE","OPTIONS"};
 static const char *CLOCKS[] = {"TIMER","STOPWATCH","ALARM"};
-static const char *APPS[] = {"CALCULATOR","SUBNET CALC","HEX CONV","FLASHLIGHT","QR WIFI","POMODORO","AGENDA","CAMERA","BATTERY GRAPH","TOTP","PASS GEN","DICE","METRONOME","MORSE","MOON/SUN","NAVIGATION"};
+static const char *APPS[] = {"CALCULATOR","SUBNET CALC","HEX CONV","FLASHLIGHT","QR WIFI","POMODORO","AGENDA","CAMERA","BATTERY GRAPH","TOTP","PASS GEN","DICE","METRONOME","MORSE","MOON/SUN","NAVIGATION","LED TEST"};
 static int appCur = 0;
 static const char *RF[] = {"WIFI SCAN","BLE SCAN","RSSI RADAR","CHAN GRAPH","GW PORTS","TRACKERS","DEAUTH WATCH","WARDRIVE","HANDSHAKE","GATT EXPLORE","ROGUE AP","ARP WATCH","BANNERS","PROBE SNIFF","BEACON MSG","PING GW","DNS LOOKUP","BLE FINDER","MDNS BROWSE","IBEACON","CHAN BUSY","CAPTIVE?","RF SUMMARY"};
 template <size_t N> static constexpr int countOf(const char *const (&)[N]) { return (int)N; }
@@ -213,6 +213,18 @@ static void setRgb(bool r, bool g, bool b) {  // active-LOW
   digitalWrite(RGB_PINS[0], r ? LOW : HIGH);
   digitalWrite(RGB_PINS[1], g ? LOW : HIGH);
   digitalWrite(RGB_PINS[2], b ? LOW : HIGH);
+}
+// Safe LED pins only: GPIO26 is a flash pin, 45 is strapping, 33 is
+// octal-flash territory. Those stay untouched until proven safe.
+static void ledsInit() {
+  pinMode(6, OUTPUT); digitalWrite(6, LOW);
+  pinMode(34, OUTPUT); digitalWrite(34, LOW);
+  pinMode(1, OUTPUT); digitalWrite(1, HIGH);   // RGB red, active-low
+  pinMode(4, OUTPUT); digitalWrite(4, HIGH);   // RGB green, active-low
+}
+static void allLedsOff() {
+  digitalWrite(6, LOW); digitalWrite(34, LOW);
+  digitalWrite(1, HIGH); digitalWrite(4, HIGH);
 }
 static const int BL_DUTY[] = {205, 150, 80, 0};  // active-low, 0 = full bright
 static void backlight(bool on) {
@@ -1689,6 +1701,23 @@ static void render(uint32_t now) {
     }
     cachedMode = mode; uiDirty = false; return;
   }
+  if (mode == M_LEDTEST) {
+    static const struct { int pin; bool low; const char *name; } T[] = {
+      {6, false, "GPIO6 LED?"}, {34, false, "GPIO34 LED?"},
+      {1, true, "GPIO1 RGB RED?"}, {4, true, "GPIO4 RGB GREEN?"},
+      {-1, false, "ALL OFF"},
+    };
+    int idx = (now / 1200) % 5;
+    static int lastIdx = -1;
+    if (!uiDirty && cachedMode == mode && idx == lastIdx) return;
+    allLedsOff();
+    if (T[idx].pin >= 0) digitalWrite(T[idx].pin, T[idx].low ? LOW : HIGH);
+    frame("LED TEST");
+    centre(44, 2, AMBER, T[idx].name);
+    centre(76, 1, BRIGHT, "WHAT LIT UP?");
+    centre(104, 1, MID, "BACK: APPS");
+    lastIdx = idx; cachedMode = mode; uiDirty = false; return;
+  }
   if (mode == M_MENU)  { drawList("MENU", MENU, countOf(MENU), menuCur, 21, 10, "> ", " <"); return; }
   if (mode == M_CLOCKS){ drawList("CLOCKS", CLOCKS, countOf(CLOCKS), clockCur, 36, 22, "> ", " <"); return; }
   if (mode == M_RF_MENU) {
@@ -2053,7 +2082,7 @@ void setup() {
   digitalWrite(TFT_RST, LOW); delay(120);
   digitalWrite(TFT_RST, HIGH); delay(240);
   bus->begin(8000000); canvas->begin(8000000);
-  tft->displayOn(); tft->invertDisplay(true); gfxReady = true;
+  tft->displayOn(); tft->invertDisplay(true); gfxReady = true; ledsInit();
 
   backlight(true);
   gfx->fillScreen(BG);
@@ -2221,7 +2250,7 @@ void loop() {
           break;
         case M_WIFI_DETAIL: runWifiScan(); mode = M_WIFI_DETAIL; break;
         case M_APPS: {
-          static const Mode adest[] = {M_CALC,M_SUBNET,M_HEX,M_FLASH,M_QR,M_POMO,M_AGENDA,M_APPS,M_BATGRAPH,M_TOTP,M_PASSGEN,M_DICE,M_METRO,M_MORSE,M_MOON,M_NAV};
+          static const Mode adest[] = {M_CALC,M_SUBNET,M_HEX,M_FLASH,M_QR,M_POMO,M_AGENDA,M_APPS,M_BATGRAPH,M_TOTP,M_PASSGEN,M_DICE,M_METRO,M_MORSE,M_MOON,M_NAV,M_LEDTEST};
           if (appCur == 3) { ledcWrite(TFT_BL, 0); }
           if (appCur == 7) {
             sendGb("{\"t\":\"intent\",\"target\":\"activity\",\"action\":\"android.media.action.IMAGE_CAPTURE\",\"flags\":[\"FLAG_ACTIVITY_NEW_TASK\"]}");
@@ -2340,7 +2369,7 @@ void loop() {
       else if (mode == M_CALC || mode == M_SUBNET || mode == M_HEX || mode == M_QR ||
                mode == M_POMO || mode == M_AGENDA || mode == M_BATGRAPH || mode == M_TOTP ||
                mode == M_PASSGEN || mode == M_DICE || mode == M_METRO || mode == M_MORSE ||
-               mode == M_MOON || mode == M_NAV) { metroRun = false; morseQuiz = false; mode = M_APPS; }
+               mode == M_MOON || mode == M_NAV || mode == M_LEDTEST) { metroRun = false; allLedsOff(); morseQuiz = false; mode = M_APPS; }
       else if (mode == M_APPS) mode = M_MENU;
       else if (mode == M_WIFI_DETAIL) mode = M_RF_RUN;
       else if (mode == M_RF_RUN) { mode = M_RF_MENU; setLeds(0); }
