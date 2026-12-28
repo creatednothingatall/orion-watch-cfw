@@ -19,7 +19,6 @@
 #include <lwip/etharp.h>
 #include <lwip/netif.h>
 #include <mbedtls/md.h>
-#include <qrcode.h>
 #include <sys/time.h>
 #include <time.h>
 #include <algorithm>
@@ -97,7 +96,7 @@ static bool vibOn = true, autoNtp = true;
 static int brightIdx = 3, autoOffIdx = 2, vibStr = 1;
 static const char *VIB_STR_L[] = {"LOW","MED","HIGH"}, *BRIGHT_L[] = {"LOW","MED","HIGH","MAX"};
 static uint32_t rfHoverSince = 0;
-static int rfHoverCur = -1, rfDescScroll = -1;
+static int rfHoverCur = -1;
 static bool rfDescActive = false, rfJumpDescOnEnter = false;
 
 static const char *RF_DESC[] = {
@@ -164,15 +163,15 @@ static String wxLoc = "", musTrack = "", musArtist = "", genPass = "DION-8K4M-9X
 static int wxTempC = 999, replyCur = 0, calcCur = 0, subnetOct = 1;
 static long alertId = 0, hexVal = 255;
 static uint32_t wxAt = 0;
-static bool musPlaying = false, metroRun = false, morseQuiz = false;
+static bool musPlaying = false, metroRun = false;
 static String calcExpr = "12+34", calcResult = "46";
 static const char CALC_KEYS[] = "789/456*123-0+C=";
-static uint32_t pomoRemain = 25 * 60000UL, pomoLast = 0, metroNext = 0, breathStart = 0, simonNextAt = 0;
+static uint32_t pomoRemain = 25 * 60000UL, pomoLast = 0, metroNext = 0, breathStart = 0;
 static bool pomoRun = false;
 static uint8_t batHist[32] = {0}; static int batHistN = 0; static uint32_t batHistAt = 0;
-static int diceVal = 6, coinHeads = 1, unitIdx = 0, unitVal = 10, morseIdx = 0, ledStep = 0;
+static int diceVal = 6, coinHeads = 1, unitIdx = 0, unitVal = 10, morseIdx = 0, ledStep = 0, metroBpm = 90;
 static int resistBand[4] = {1, 0, 2, 0}, resistSel = 0;
-static uint8_t simonSeq[16]; static int simonLen = 0, simonPos = 0, simonPhase = 0, simonLit = -1;
+static int simonLen = 0, simonPhase = 0, simonLit = -1;
 static const char *REPLIES[] = {"OK","YES","NO","ON MY WAY","CALL YOU LATER","DISMISS"};
 
 static const char *encName(int e);
@@ -270,7 +269,6 @@ static void drawBleIcon(int x, int y, uint16_t col) {
   gfx->drawLine(x + 6, y + 5, x + 3, y + 7, col);
 }
 static void drawWifiIcon(int x, int y, uint16_t col) {
-  // Clean 3-bar Wi-Fi signal icon without clipping mask
   gfx->fillCircle(x + 4, y + 7, 1, col);
   gfx->drawFastHLine(x + 2, y + 4, 5, col);
   gfx->drawPixel(x + 1, y + 5, col); gfx->drawPixel(x + 7, y + 5, col);
@@ -608,9 +606,7 @@ static void runRfTool(int idx) {
       else rfStatus = String("PROBES: ") + probeCount;
       break;
     }
-    case 7: {
-      runWifiScan(); wardriveSaved = (int)scans.size(); rfStatus = String("LOGGED: ") + wardriveSaved; break;
-    }
+    case 7: runWifiScan(); wardriveSaved = (int)scans.size(); rfStatus = String("LOGGED: ") + wardriveSaved; break;
     case 9: runBleScan(); rfStatus = scans.empty() ? "NO GATT" : "GATT TARGETS"; break;
     case 10: case 25: case 26: {
       runWifiScan(); int dup = 0, openAp = 0;
@@ -629,9 +625,7 @@ static void runRfTool(int idx) {
       WiFiClient c; c.setTimeout(1000); bool ok = c.connect(WiFi.gatewayIP(), 80);
       rfStatus = ok ? "HTTP 80 OPEN" : "HTTP 80 CLOSED"; radioOff(); break;
     }
-    case 14: {
-      beaconOn = !beaconOn; rfStatus = beaconOn ? "BEACON ON" : "BEACON OFF"; break;
-    }
+    case 14: beaconOn = !beaconOn; rfStatus = beaconOn ? "BEACON ON" : "BEACON OFF"; break;
     case 15: {
       if (!joinWifi()) return;
       uint32_t t0 = millis(); WiFiClient c; c.setTimeout(1200); bool ok = c.connect(WiFi.gatewayIP(), 80);
@@ -858,11 +852,9 @@ static void render(uint32_t now) {
   }
   if (mode == M_FLASH) { gfx->fillScreen(0xFFFF); cachedMode = mode; uiDirty = false; return; }
   if (mode == M_QR) {
-    frame("QR WIFI"); QRCode qr; uint8_t d[qrcode_getBufferSize(2)];
-    String txt = String("WIFI:S:") + (savedSsid.length() ? savedSsid : "DIONOS") + ";;";
-    qrcode_initText(&qr, d, 2, ECC_LOW, txt.c_str());
-    int scale = 2, ox = (128 - qr.size * scale) / 2, oy = 24;
-    for (int y = 0; y < qr.size; y++) for (int x = 0; x < qr.size; x++) if (qrcode_getModule(&qr, x, y)) gfx->fillRect(ox + x * scale, oy + y * scale, scale, scale, BRIGHT);
+    frame("QR WIFI");
+    centre(44, 1, AMBER, savedSsid.length() ? savedSsid.substring(0, 18) : "DIONOS");
+    centre(66, 1, MID, "QR LIB UNAVAIL");
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_POMO) {
