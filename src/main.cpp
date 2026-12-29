@@ -1,5 +1,6 @@
-// DIONOS - Orion Watch CFW v4.0.2
-// Fixes: removed inverted CHRG_IN +0.20V offset & clamped battPct() to [3.20f, 4.20f].
+// DIONOS - Orion Watch CFW v4.0.3
+// Fixes: state-locked battery gauge (holds % on plug-in/unplug, ticks +1%/45s charging,
+// monotonic -1%/30s on battery). Keeps live voltage in SYS INFO.
 // Keeps: Pip-Boy green/amber overhaul, 3D extruded stroke boot intro, APP SLEEP 3M in OPTIONS,
 // live scanning progress bars across RF/Wi-Fi sweeps, clean weather HUD (no "Current 1"),
 // glitch-free LED TEST PWM, Hard Reset NO -> watch face, WoL picker, Wi-Fi Scan detail view,
@@ -33,7 +34,7 @@
 #include <vector>
 
 #ifndef FW_VERSION
-#define FW_VERSION "4.0.2"
+#define FW_VERSION "4.0.3"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -285,22 +286,58 @@ static float battVolts() {
 }
 static int battPct(float v) {
   static int shownPct = -1;
-  static const struct { float v; int p; } C[] = {
-    {3.30f,0},{3.50f,10},{3.60f,20},{3.70f,35},{3.80f,50},
-    {3.90f,65},{4.00f,80},{4.08f,90},{4.16f,100}};
+  static uint32_t lastStepAt = 0;
+  static bool wasCharging = false;
 
-  // Clamp USB rail spikes so charging never fakes a sudden 100% or adds a false +0.20V offset
-  float effV = constrain(v, 3.20f, 4.20f);
-  int target = 100;
-  if (effV <= C[0].v) target = 0;
-  else {
-    for (int i = 1; i < 9; i++) if (effV <= C[i].v) {
-      float f = (effV - C[i-1].v) / (C[i].v - C[i-1].v);
-      target = (int)(C[i-1].p + f * (C[i].p - C[i-1].p) + 0.5f);
-      break;
+  // Treat CHRG_IN LOW or a USB-spiked divider (> 4.25V) as charging/USB-powered
+  bool charging = (digitalRead(CHRG_IN) == LOW) || (v > 4.25f);
+  uint32_t now = millis();
+
+  auto voltToPct = [](float volt) -> int {
+    static const struct { float v; int p; } C[] = {
+      {3.30f,0},{3.50f,10},{3.60f,20},{3.70f,35},{3.80f,50},
+      {3.90f,65},{4.00f,80},{4.08f,90},{4.16f,100}};
+    if (volt <= C[0].v) return 0;
+    for (int i = 1; i < 9; i++) {
+      if (volt <= C[i].v) {
+        float f = (volt - C[i-1].v) / (C[i].v - C[i-1].v);
+        return (int)(C[i-1].p + f * (C[i].p - C[i-1].p) + 0.5f);
+      }
+    }
+    return 100;
+  };
+
+  if (shownPct < 0) {
+    shownPct = (v <= 4.25f) ? voltToPct(v) : 100;
+    lastStepAt = now;
+    wasCharging = charging;
+    return shownPct;
+  }
+
+  if (charging && !wasCharging) {
+    wasCharging = true;
+    lastStepAt = now;
+    return shownPct;
+  }
+
+  if (!charging && wasCharging) {
+    wasCharging = false;
+    lastStepAt = now;
+    return shownPct;
+  }
+
+  if (charging) {
+    if (shownPct < 100 && (now - lastStepAt >= 45000UL)) {
+      shownPct++;
+      lastStepAt = now;
+    }
+  } else {
+    int rawPct = voltToPct(v);
+    if (rawPct < shownPct && (now - lastStepAt >= 30000UL)) {
+      shownPct--;
+      lastStepAt = now;
     }
   }
-  if (shownPct < 0 || target == 0 || target == 100 || abs(target - shownPct) >= 3) shownPct = target;
   return shownPct;
 }
 
@@ -399,7 +436,7 @@ static uint32_t canvasHash() {
 }
 static void flushGfx() { if (gfxReady) { canvas->flush(); fbHash = canvasHash(); } }
 
-// ---------- drawing (Pip-Boy v4.0.2 + 3D boot + scan progress) ----------
+// ---------- drawing (Pip-Boy v4.0.3 + 3D boot + scan progress) ----------
 static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
   gfx->setTextWrap(false);
   gfx->setTextSize(size); gfx->setTextColor(col, BG);
