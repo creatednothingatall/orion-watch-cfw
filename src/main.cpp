@@ -1,7 +1,8 @@
-// DIONOS - Orion Watch CFW v3.1.5
-// Overhaul: pure digital sleep LED off (zero dim leak), Camera shutter app,
-// LAN HOSTS / WAKE ON LAN / AP AUDIT / EVIL TWIN wired, live 1.5s LED BRI preview,
-// BACKLIGHT label, high-contrast SYS INFO, animated watch face & glowing bracket UI.
+// DIONOS - Orion Watch CFW v3.1.6
+// Includes: WIFI CLONE (scan/select/start/stop SoftAP without duplicate/recursive scans),
+// sleep-safe SoftAP guard, pure digital sleep LED off, Camera shutter app,
+// LAN HOSTS / WAKE ON LAN / AP AUDIT / EVIL TWIN, live 1.5s LED BRI preview,
+// BACKLIGHT label, high-contrast SYS INFO, animated watch face, SPI pins intact.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -31,7 +32,7 @@
 #include <vector>
 
 #ifndef FW_VERSION
-#define FW_VERSION "3.1.5"
+#define FW_VERSION "3.1.6"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -110,7 +111,7 @@ static uint32_t appHoverSince = 0;
 static int appHoverCur = -1;
 static bool appDescActive = false;
 
-static const char *RF[] = {"WIFI SCAN","BLE SCAN","RSSI RADAR","CHAN GRAPH","GW PORTS","TRACKERS","DEAUTH WATCH","WARDRIVE","HANDSHAKE","GATT EXPLORE","ROGUE AP","ARP WATCH","BANNERS","PROBE SNIFF","BEACON MSG","PING GW","DNS LOOKUP","BLE FINDER","MDNS BROWSE","IBEACON","CHAN BUSY","CAPTIVE?","RF SUMMARY","LAN HOSTS","WAKE ON LAN","AP AUDIT","EVIL TWIN"};
+static const char *RF[] = {"WIFI SCAN","BLE SCAN","RSSI RADAR","CHAN GRAPH","GW PORTS","TRACKERS","DEAUTH WATCH","WARDRIVE","HANDSHAKE","GATT EXPLORE","ROGUE AP","ARP WATCH","BANNERS","PROBE SNIFF","BEACON MSG","PING GW","DNS LOOKUP","BLE FINDER","MDNS BROWSE","IBEACON","CHAN BUSY","CAPTIVE?","RF SUMMARY","LAN HOSTS","WAKE ON LAN","AP AUDIT","EVIL TWIN","WIFI CLONE"};
 template <size_t N> static constexpr int countOf(const char *const (&)[N]) { return (int)N; }
 static int menuCur = 0, clockCur = 0, rfCur = 0, optCur = 0, wifiCur = 0, rfListCur = 0;
 static int cachedCursor = -1;
@@ -154,7 +155,8 @@ static const char *RF_DESC[] = {
  "Sweeps your local /24 subnet for responding hosts on common ports.",
  "Broadcasts a Wake-on-LAN magic packet across your local Wi-Fi subnet.",
  "Audits nearby Wi-Fi APs by security type (OPEN, WEP, WPA, WPA2/3).",
- "Detects duplicate SSIDs with different BSSIDs (possible evil twin AP)."};
+ "Detects duplicate SSIDs with different BSSIDs (possible evil twin AP).",
+ "Scans APs. L/R picks SSID, CLK starts or stops an open SoftAP clone on that channel (authorized testing)."};
 
 static String savedSsid, savedPass, selectedSsid, enteredPass, rfStatus = "READY";
 static String wifiSsids[8], wifiPasses[8];
@@ -206,6 +208,10 @@ static volatile int eapolCount = 0;
 static char probeNames[8][33];
 static volatile int probeFound = 0;
 static bool beaconOn = false;
+static String selectedSSID = "";
+static int selectedNetworkIndex = -1;
+static int cloneChannel = 1;
+static bool wifiCloneActive = false;
 static long alertId = 0;
 static bool alertReply = false;
 static int replyCur = 0;
@@ -415,15 +421,11 @@ static void playBootIntro() {
     uint32_t el = millis() - t0;
     float p = min(1.0f, el / 1600.0f);
     gfx->fillScreen(BG);
-    // Synthwave horizon grid
     for (int i = 0; i < 6; i++) {
       int y = 66 + i * i * 2 + (int)((el / 40) % 6);
       if (y < 126) gfx->drawFastHLine(4, y, 120, DIM);
     }
-    for (int i = -4; i <= 4; i++) {
-      gfx->drawLine(64 + i * 6, 66, 64 + i * 24, 126, DIM);
-    }
-    // Glowing sun arc
+    for (int i = -4; i <= 4; i++) gfx->drawLine(64 + i * 6, 66, 64 + i * 24, 126, DIM);
     int r = (int)(p * 26);
     gfx->drawCircle(64, 62, r, AMBER);
     if (r > 4) gfx->drawCircle(64, 62, r - 3, CYAN);
@@ -560,6 +562,7 @@ static void rememberWifi(const String &ssid, const String &pass) {
   wifiSsids[0] = ssid; wifiPasses[0] = pass; savedSsid = ssid; savedPass = pass; savePrefs();
 }
 static void radioOff() {
+  if (wifiCloneActive) return;
   WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
   if (bleInit) NimBLEDevice::getAdvertising()->start();
 }
@@ -952,6 +955,54 @@ static void runApAudit() {
   scans.push_back({String("WPA2+: ") + wpa2N, "", 0, 0});
   rfStatus = String("AUDITED: ") + max(n, 0); pulseVibro(50); uiDirty = true;
 }
+static void startClone(int idx) {
+  if (idx < 0 || idx >= (int)scans.size()) { rfStatus = "NO AP SELECTED"; return; }
+  const Scan &ap = scans[idx];
+  selectedSSID = ap.full;
+  cloneChannel = constrain(ap.channel, 1, 13);
+  vibroStop();
+  if (bleInit) NimBLEDevice::getAdvertising()->stop();
+  WiFi.mode(WIFI_AP);
+  bool ok = WiFi.softAP(selectedSSID.c_str(), nullptr, cloneChannel, 0, 4);
+  wifiCloneActive = ok;
+  rfStatus = ok ? (String("CLONE c") + cloneChannel + ":" + selectedSSID.substring(0, 8)) : "SOFTAP FAIL";
+  pulseVibro(ok ? 60 : 120); uiDirty = true;
+}
+static void runWiFiSelect() {
+  vibroStop(); scans.clear(); memset(chanCount, 0, sizeof(chanCount));
+  selectedNetworkIndex = -1; rfListCur = 0; rfStatus = "SELECT NETWORK...";
+  if (bleInit) NimBLEDevice::getAdvertising()->stop();
+  WiFi.mode(WIFI_STA); WiFi.disconnect();
+  int n = WiFi.scanNetworks(false, true);
+  for (int i = 0; i < n; i++) {
+    String ssid = WiFi.SSID(i); if (!ssid.length()) continue;
+    int ch = WiFi.channel(i);
+    if (ch >= 1 && ch <= 13) chanCount[ch]++;
+    scans.push_back({ssid.substring(0, 12), ssid, WiFi.RSSI(i), ch, WiFi.BSSIDstr(i), (int)WiFi.encryptionType(i)});
+    if (selectedSSID.length() && ssid == selectedSSID) selectedNetworkIndex = (int)scans.size() - 1;
+  }
+  WiFi.scanDelete();
+  if (!wifiCloneActive) radioOff();
+  sortScans();
+  if (selectedNetworkIndex < 0 && !scans.empty()) selectedNetworkIndex = 0;
+  if (selectedNetworkIndex >= 0) { selectedSSID = scans[selectedNetworkIndex].full; rfListCur = selectedNetworkIndex; }
+  rfStatus = scans.empty() ? "NO APS FOUND" : (String("SEL: ") + scans[selectedNetworkIndex].label);
+  pulseVibro(45); uiDirty = true;
+}
+static void stopWiFiClone() {
+  vibroStop(); WiFi.softAPdisconnect(true); wifiCloneActive = false; radioOff();
+  rfStatus = selectedSSID.length() ? (String("STOPPED: ") + selectedSSID.substring(0, 10)) : String("CLONE STOPPED");
+  pulseVibro(45); uiDirty = true;
+}
+static void startWiFiClone() {
+  if (scans.empty() || selectedNetworkIndex < 0) runWiFiSelect();
+  if (!scans.empty() && selectedNetworkIndex >= 0) startClone(selectedNetworkIndex);
+}
+static void runWiFiClone() {
+  if (wifiCloneActive) { stopWiFiClone(); return; }
+  runWiFiSelect();
+  startWiFiClone();
+}
 
 static double calcEval(const String &e) {
   double acc = 0, cur = 0, frac = 0; char op = '+'; bool dot = false, any = false;
@@ -1107,7 +1158,7 @@ static void statIcons() {
   Ico list[8]; int n = 0;
   if (bleConn) list[n++] = {0, CYAN};
   else if (bleInit) list[n++] = {0, MID};
-  bool wifiLive = WiFi.status() == WL_CONNECTED;
+  bool wifiLive = WiFi.status() == WL_CONNECTED || wifiCloneActive;
   bool wifiRecent = !wifiLive && wifiBlueUntil && (int32_t)(millis() - wifiBlueUntil) < 0;
   if (wifiLive || wifiRecent) list[n++] = {1, CYAN};
   else if (wifiCount) list[n++] = {1, DIM};
@@ -1152,7 +1203,8 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
   int iconKey = (bleConn ? 1 : 0) | (WiFi.status() == WL_CONNECTED ? 2 : 0) |
                 (alarmOn ? 4 : 0) | (timerRun ? 8 : 0) | (vibOn ? 16 : 0) |
                 (digitalRead(CHRG_IN) == LOW ? 32 : 0) | (musPlaying ? 64 : 0) |
-                ((wifiBlueUntil && (int32_t)(now - wifiBlueUntil) < 0) ? 128 : 0);
+                ((wifiBlueUntil && (int32_t)(now - wifiBlueUntil) < 0) ? 128 : 0) |
+                (wifiCloneActive ? 256 : 0);
 
   if (full) {
     static const char *DAYS[] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
@@ -1166,7 +1218,6 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
     modeEnterAt = now;
   }
 
-  // Animated pulse scan bar under header
   if (full || now - lastAnim >= 120) {
     int px = 6 + ((int)(now / 25) % 108);
     gfx->drawFastHLine(4, 21, 120, BG);
@@ -1266,7 +1317,7 @@ static void render(uint32_t now) {
       appHoverSince = now; appHoverCur = appCur; appDescActive = false; cachedCursor = -1;
     } else if (appCur != appHoverCur) {
       appHoverCur = appCur; appHoverSince = now;
-      if (appDescActive) { appDescActive = false; }
+      if (appDescActive) appDescActive = false;
     }
     if (now - appHoverSince < 2000) {
       static int lastStart = -1; int total = countOf(APPS), vis = 9, start = constrain(appCur - 4, 0, max(0, total - vis));
@@ -1334,7 +1385,7 @@ static void render(uint32_t now) {
       rfHoverSince = now; rfHoverCur = rfCur; rfDescScroll = -1; rfDescActive = false; cachedCursor = -1;
     } else if (rfCur != rfHoverCur) {
       rfHoverCur = rfCur; rfHoverSince = now; rfDescScroll = -1;
-      if (rfDescActive) { rfDescActive = false; }
+      if (rfDescActive) rfDescActive = false;
     }
     if (now - rfHoverSince < 2000) {
       static int lastStart = -1;
@@ -1475,12 +1526,9 @@ static void render(uint32_t now) {
   }
   if (mode == M_SYS) {
     char b[32]; frame("SYS INFO");
-    snprintf(b, sizeof(b), "BAT: %d%% %.2fV", battPct(vbat), vbat);
-    centre(28, 1, AMBER, b);
-    snprintf(b, sizeof(b), "FW:  v%s", FW_VERSION);
-    centre(46, 1, BRIGHT, b);
-    snprintf(b, sizeof(b), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024));
-    centre(64, 1, CYAN, b);
+    snprintf(b, sizeof(b), "BAT: %d%% %.2fV", battPct(vbat), vbat); centre(28, 1, AMBER, b);
+    snprintf(b, sizeof(b), "FW:  v%s", FW_VERSION); centre(46, 1, BRIGHT, b);
+    snprintf(b, sizeof(b), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024)); centre(64, 1, CYAN, b);
     centre(82, 1, WHITE, String("WX:  ") + (wxTempC != 999 ? String(wxTempC) + "C" : String("--")));
     centre(100, 1, BRIGHT, String("RX:  ") + rxPackets + (bleConn ? " (BLE OK)" : " (NO BLE)"));
     cachedMode = mode; uiDirty = false; return;
@@ -1493,7 +1541,12 @@ static void render(uint32_t now) {
     if (rfCur == 3 || rfCur == 20) {
       int mx = 1; for (int ch = 1; ch <= 13; ch++) mx = max(mx, chanCount[ch]);
       for (int ch = 1; ch <= 13; ch++) { int x = 14 + (ch - 1) * 8, h = chanCount[ch] * 48 / mx; gfx->drawRect(x, 44, 6, 48, DIM); if (h) gfx->fillRect(x, 92 - h, 6, h, (ch == 1 || ch == 6 || ch == 11) ? AMBER : CYAN); }
-    } else for (int i = 0; i < min(5, (int)scans.size()); i++) menuRow(44 + i * 13, 11, i == rfListCur ? AMBER : BRIGHT, scans[i].label + " " + (scans[i].rssi ? String(scans[i].rssi) : String("")), i == rfListCur);
+    } else for (int i = 0; i < min(5, (int)scans.size()); i++) {
+      String rowTxt = scans[i].label + (scans[i].rssi ? (" " + String(scans[i].rssi)) : String(""));
+      if (rfCur == 27 && i == selectedNetworkIndex) rowTxt = "*" + rowTxt;
+      menuRow(44 + i * 13, 11, i == rfListCur ? AMBER : BRIGHT, rowTxt, i == rfListCur);
+    }
+    if (rfCur == 27) centre(112, 1, CYAN, wifiCloneActive ? "CLK:STOP CLONE" : "CLK:CLONE SEL");
     cachedMode = mode; uiDirty = false; return;
   }
 }
@@ -1579,7 +1632,16 @@ void loop() {
       case M_STOPWATCH: if (!swRun) swElapsed = swLap = 0; break;
       case M_ALARM: { int total = wrap(alarmH * 60 + alarmM - step * (rep ? 60 : 15), 1440); alarmH = total / 60; alarmM = total % 60; alarmFiredDay = -1; savePrefs(); } break;
       case M_WIFI_PICK: if (!scans.empty()) wifiCur = wrap(wifiCur + step, scans.size()); break;
-      case M_RF_RUN: if (!scans.empty()) rfListCur = wrap(rfListCur + step, scans.size()); break;
+      case M_RF_RUN:
+        if (!scans.empty()) {
+          rfListCur = wrap(rfListCur + step, scans.size());
+          if (rfCur == 27) {
+            selectedNetworkIndex = rfListCur;
+            selectedSSID = scans[rfListCur].full;
+            rfStatus = String("SEL: ") + scans[rfListCur].label;
+          }
+        }
+        break;
       case M_WIFI_PASS: passCur = wrap(passCur + step, PASS_TOTAL); break;
       case M_WIFI_SAVED: if (wifiCount) wifiSavedCur = wrap(wifiSavedCur + step, wifiCount); break;
       default: break;
@@ -1634,6 +1696,13 @@ void loop() {
           else if (rfCur == 23) runLanHosts();
           else if (rfCur == 24) runWakeOnLan();
           else if (rfCur == 25) runApAudit();
+          else if (rfCur == 27) runWiFiClone();
+          break;
+        case M_RF_RUN:
+          if (rfCur == 27) {
+            if (wifiCloneActive) stopWiFiClone();
+            else startWiFiClone();
+          }
           break;
         case M_APPS: {
           static const Mode adest[] = {M_CALC,M_SUBNET,M_HEX,M_FLASH,M_QR,M_POMO,M_AGENDA,M_CAMERA,M_BATGRAPH,M_TOTP,M_PASSGEN,M_DICE,M_METRO,M_MORSE,M_MOON,M_NAV,M_LEDTEST,M_UNIT,M_RESIST,M_SIMON,M_BREATH};
@@ -1720,14 +1789,17 @@ void loop() {
         appHoverSince = now; appHoverCur = appCur; appDescActive = false;
       }
       else if (mode == M_APPS) mode = M_MENU;
-      else if (mode == M_RF_RUN) { mode = M_RF_MENU; rfHoverSince = now; rfHoverCur = rfCur; rfDescScroll = -1; rfDescActive = false; setLeds(0); }
+      else if (mode == M_RF_RUN) {
+        if (wifiCloneActive) stopWiFiClone();
+        mode = M_RF_MENU; rfHoverSince = now; rfHoverCur = rfCur; rfDescScroll = -1; rfDescActive = false; setLeds(0);
+      }
       else mode = mode != M_WATCH ? M_WATCH : M_MENU;
       uiDirty = true;
     }
   }
 
   if (now - lastTick >= 80) { render(now); lastTick = now; if (canvasHash() != fbHash) flushGfx(); }
-  if (screenSleeping && !bleConn && !ringing && !metroRun && !vibroOffAt) {
+  if (screenSleeping && !bleConn && !ringing && !metroRun && !vibroOffAt && !wifiCloneActive) {
     if (!advStoppedForSleep) { if (bleInit) NimBLEDevice::getAdvertising()->stop(); radioOff(); advStoppedForSleep = true; }
     for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) gpio_wakeup_enable((gpio_num_t)p, GPIO_INTR_HIGH_LEVEL);
     esp_sleep_enable_gpio_wakeup(); esp_sleep_enable_timer_wakeup(400000); Serial.flush(); esp_light_sleep_start();
