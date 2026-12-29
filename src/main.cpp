@@ -1,5 +1,6 @@
-// DIONOS - Orion Watch CFW v5.0.1
-// Full 4x LED + 3x RGB PWM control from Orion Watch v1.0 schematic + CALIB_EN diag.
+// DIONOS - Orion Watch CFW v5.0.2
+// Keeps LEDC PWM strictly on {6, 34, 1, 4} (avoids IO26/IO33/IO45 flash/PSRAM/sleep reset issues).
+// Removes esp_pm_configure / esp_light_sleep_start to stop USB-only boot loops.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <NimBLEDevice.h>
@@ -10,9 +11,7 @@
 #include <Wire.h>
 #include <esp_sntp.h>
 #include <esp_wifi.h>
-#include <esp_sleep.h>
 #include <esp_system.h>
-#include <esp_pm.h>
 #include <lwip/etharp.h>
 #include <lwip/netif.h>
 #include <qrcode.h>
@@ -29,7 +28,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "5.0.1"
+#define FW_VERSION "5.0.2"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -42,8 +41,8 @@ static constexpr int POWEROFF = 21;
 static constexpr int CHRG_IN = 37;
 static constexpr int VIBRO = 41;
 static constexpr int LEVER_R = 38, LEVER_PUSH = 39, LEVER_L = 40;
-static constexpr int LED_PINS[4] = {6, 34, 26, 45};  // LED1..LED4
-static constexpr int RGB_PINS[3] = {1, 4, 33};       // RGB_R, RGB_G, RGB_B (active-LOW)
+static constexpr int LED_PINS[4] = {6, 34, 26, 45};
+static constexpr int RGB_PINS[3] = {1, 4, 33};
 static constexpr uint8_t RTC_ADDR = 0x51;
 
 #define SVC_UUID "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
@@ -98,7 +97,7 @@ static const char *APP_DESC[] = {
   "Morse code reference and quiz. L/R letter, CLK buzzes.",
   "Moon phase, illumination and sunrise/sunset estimate.",
   "Turn-by-turn navigation pushed from phone over BLE.",
-  "Cycles all 4 meter LEDs and RGB channels for testing.",
+  "Cycles meter and RGB LEDs for testing.",
   "Converts KM, MI, M, CM, KG, LB, C, F and more. CLK unit.",
   "4-band resistor color code calculator. L/R col, CLK band.",
   "Memory light game using L/CLK/R and watch LEDs.",
@@ -341,43 +340,41 @@ static void pulseVibro(uint16_t ms = 35) {
 }
 static void vibroStop() { vibroWrite(false); vibroOffAt = 0; }
 
-// Full 4x meter LED + 3x RGB PWM management (active-LOW for RGB & LED2/3/4, active-HIGH for LED1)
+// Safe 4-pin LEDC PWM set: IO6 (LED1), IO34 (LED2), IO1 (RGB_R), IO4 (RGB_G).
+// IO26, IO33, and IO45 are excluded from ledcAttach to prevent resets/glitches.
 static void ledsDetachOff() {
   if (ledPwmAttached) {
-    for (int p : {6, 34, 26, 45, 1, 4, 33}) ledcDetach(p);
+    for (int p : {6, 34, 1, 4}) ledcDetach(p);
     ledPwmAttached = false;
   }
   pinMode(6, OUTPUT);  digitalWrite(6, LOW);
   pinMode(34, OUTPUT); digitalWrite(34, HIGH);
-  pinMode(26, OUTPUT); digitalWrite(26, HIGH);
-  pinMode(45, OUTPUT); digitalWrite(45, HIGH);
   pinMode(1, OUTPUT);  digitalWrite(1, HIGH);
   pinMode(4, OUTPUT);  digitalWrite(4, HIGH);
-  pinMode(33, OUTPUT); digitalWrite(33, HIGH);
 }
 static void ledsPwmInit() {
   if (ledPwmAttached) return;
-  for (int p : {6, 34, 26, 45, 1, 4, 33}) ledcAttach(p, 5000, 8);
+  for (int p : {6, 34, 1, 4}) ledcAttach(p, 5000, 8);
   ledPwmAttached = true;
   ledcWrite(6, 0);
-  for (int p : {34, 26, 45, 1, 4, 33}) ledcWrite(p, 255);
+  ledcWrite(34, 255);
+  ledcWrite(1, 255);
+  ledcWrite(4, 255);
 }
 static void writeMeterLeds(int level) {
   uint8_t d = LED_PWM_LVL[constrain(ledBright, 0, 2)];
   uint8_t inv = (uint8_t)(255 - d);
   ledcWrite(6,  level >= 1 ? d   : 0);
   ledcWrite(34, level >= 2 ? inv : 255);
-  ledcWrite(26, level >= 3 ? inv : 255);
-  ledcWrite(45, level >= 4 ? inv : 255);
 }
 static void applyNotifyLeds(bool r, bool g, bool b, bool br) {
-  if (!r && !g && !b && !br) { ledsDetachOff(); return; }
+  (void)b;
+  if (!r && !g && !br) { ledsDetachOff(); return; }
   ledsPwmInit();
   uint8_t d = LED_PWM_LVL[constrain(ledBright, 0, 2)];
   uint8_t inv = (uint8_t)(255 - d);
-  ledcWrite(1,  r  ? inv : 255);
-  ledcWrite(4,  g  ? inv : 255);
-  ledcWrite(33, b  ? inv : 255);
+  ledcWrite(1, r ? inv : 255);
+  ledcWrite(4, g ? inv : 255);
   writeMeterLeds(br ? 4 : 0);
 }
 static void setLeds(int level, bool allowDetach = true) {
@@ -386,15 +383,15 @@ static void setLeds(int level, bool allowDetach = true) {
   writeMeterLeds(constrain(level, 0, 4));
 }
 static void setRgb(bool r, bool g, bool b) {
-  if (!r && !g && !b) {
-    if (ledPwmAttached) { ledcWrite(1, 255); ledcWrite(4, 255); ledcWrite(33, 255); }
+  (void)b;
+  if (!r && !g) {
+    if (ledPwmAttached) { ledcWrite(1, 255); ledcWrite(4, 255); }
     return;
   }
   ledsPwmInit();
   uint8_t inv = (uint8_t)(255 - LED_PWM_LVL[constrain(ledBright, 0, 2)]);
-  ledcWrite(1,  r ? inv : 255);
-  ledcWrite(4,  g ? inv : 255);
-  ledcWrite(33, b ? inv : 255);
+  ledcWrite(1, r ? inv : 255);
+  ledcWrite(4, g ? inv : 255);
 }
 static void allLedsOff() { ledsDetachOff(); }
 
@@ -410,8 +407,7 @@ static void backlight(bool on) {
   }
   screenSleeping = !on;
 }
-static bool advStoppedForSleep = false, pmOk = false;
-static uint32_t sleepSlices = 0;
+static bool advStoppedForSleep = false;
 static bool wakeTouch(uint32_t now) {
   lastActivity = now;
   if (!screenSleeping) return false;
@@ -1316,11 +1312,11 @@ static void render(uint32_t now) {
     else if (mode == M_MORSE) { static const char *MORSE[] = {".-","-...","-.-.","-..",".","..-.","--.","....","..",".---","-.-",".-..","--","-.","---",".--.","--.-",".-.","...","-","..-","...-",".--","-..-","-.--","--.."}; if (morseQuiz) { centre(34, 2, AMBER, "?"); centre(62, 2, BRIGHT, String((char)('A' + morseGuess))); centre(100, 1, MID, "L/R:GUESS CLK:CHECK"); } else { centre(30, 3, BRIGHT, String((char)('A' + morseLetter))); centre(68, 2, AMBER, MORSE[morseLetter]); centre(100, 1, MID, "L/R:LTR CLK:BUZZ"); } }
     else if (mode == M_MOON) { double age = fmod((time(nullptr) - 947182440) / 86400.0, 29.53058867); if (age < 0) age += 29.53058867; int illum = (int)((1 - cos(2 * PI * age / 29.53058867)) / 2 * 100); const char *phase = age < 1.8 ? "NEW" : age < 5.5 ? "WAX CRES" : age < 9.2 ? "FIRST QTR" : age < 12.9 ? "WAX GIB" : age < 16.6 ? "FULL" : age < 20.3 ? "WAN GIB" : age < 24 ? "LAST QTR" : "WAN CRES"; centre(28, 1, AMBER, phase); snprintf(b, sizeof(b), "ILLUM %d%% AGE %.1fD", illum, age); centre(46, 1, BRIGHT, b); time_t tt = time(nullptr); struct tm *lt = localtime(&tt); int doy = lt->tm_yday + 1; double decl = -23.44 * cos(2 * PI * (doy + 10) / 365.0) * PI / 180; double lat = 53.70 * PI / 180; double cosH = constrain(-tan(lat) * tan(decl), -1.0, 1.0); double H = acos(cosH) * 180 / PI / 15.0; double noon = 12.0 + 2.30 / 15.0 + (lt->tm_isdst ? 1 : 0); double rise = noon - H, set = noon + H; snprintf(b, sizeof(b), "RISE %02d:%02d", (int)rise, (int)((rise - (int)rise) * 60)); centre(70, 1, BRIGHT, b); snprintf(b, sizeof(b), "SET  %02d:%02d", (int)set, (int)((set - (int)set) * 60)); centre(88, 1, MID, b); }
     else if (mode == M_NAV) { centre(40, 2, AMBER, navDist.length() ? navDist.substring(0, 10) : String("NO NAV")); centre(66, 1, BRIGHT, navInstr.length() ? navInstr.substring(0, 20) : String("WAIT PHONE NAV")); }
-    else if (mode == M_LEDTEST) { int step = (now / 800) % 5; setLeds(step, false); setRgb(step == 1, step == 2, step == 3); snprintf(b, sizeof(b), "METER %d/4", step); centre(52, 2, AMBER, b); centre(82, 1, BRIGHT, String("BRI: ") + LED_BRIGHT_L[ledBright]); }
+    else if (mode == M_LEDTEST) { int step = (now / 800) % 5; setLeds(step, false); setRgb(step == 1, step == 2, false); snprintf(b, sizeof(b), "METER %d/4", step); centre(52, 2, AMBER, b); centre(82, 1, BRIGHT, String("BRI: ") + LED_BRIGHT_L[ledBright]); }
     else if (mode == M_UNIT) { static const struct { const char *from, *to; float f, add; } U[] = {{"KM","MI",0.6214f,0},{"MI","KM",1.6093f,0},{"M","FT",3.2808f,0},{"CM","IN",0.3937f,0},{"KG","LB",2.2046f,0},{"LB","KG",0.4536f,0},{"G","OZ",0.03527f,0},{"C","F",1.8f,32},{"F","C",0.5556f,-17.7778f},{"L","GAL",0.21997f,0},{"MPH","KMH",1.6093f,0},{"MB","GB",0.0009766f,0}}; snprintf(b, sizeof(b), "%d %s", unitVal, U[unitIdx].from); centre(36, 2, BRIGHT, b); float out = U[unitIdx].from[0] == 'F' ? (unitVal - 32) * 0.5556f : unitVal * U[unitIdx].f + U[unitIdx].add; snprintf(b, sizeof(b), "= %.3g %s", out, U[unitIdx].to); centre(66, 2, AMBER, b); centre(102, 1, MID, "L/R:VAL CLK:UNIT"); }
     else if (mode == M_RESIST) { static const char *COLS[] = {"BLACK","BROWN","RED","ORANGE","YELLOW","GREEN","BLUE","VIOLET","GREY","WHITE"}; static const uint16_t RGB565[] = {0x0000,0xA145,0xF800,0xFD20,0xFFE0,0x07E0,0x001F,0x801F,0x8410,0xFFFF}; gfx->drawRect(14, 44, 100, 26, MID); gfx->drawLine(2, 57, 14, 57, MID); gfx->drawLine(114, 57, 126, 57, MID); for (int i = 0; i < 4; i++) { int x = 26 + i * 20, ci = i < 3 ? resistBand[i] : 1; gfx->fillRect(x, 45, 10, 24, RGB565[ci]); if (i == resistSel) gfx->drawRect(x - 2, 42, 14, 30, AMBER); } double ohms = (resistBand[0] * 10 + resistBand[1]) * pow(10.0, resistBand[2]); if (ohms >= 1000000) snprintf(b, sizeof(b), "%.3g Mohm", ohms / 1000000); else if (ohms >= 1000) snprintf(b, sizeof(b), "%.3g kohm", ohms / 1000); else snprintf(b, sizeof(b), "%.3g ohm", ohms); centre(80, 2, AMBER, b); centre(102, 1, MID, String("B") + (resistSel + 1) + ": " + COLS[resistBand[resistSel < 3 ? resistSel : 0]]); }
-    else if (mode == M_SIMON) { if (simonPhase == 1 && now >= simonNextAt) { if (simonShow < simonLen) { simonLit = simonSeq[simonShow]; setRgb(simonLit == 0, simonLit == 1, simonLit == 2); simonShow++; simonNextAt = now + 450; } else if (simonLit >= 0) { simonLit = -1; allLedsOff(); simonNextAt = now + 250; } else { simonPhase = 2; simonPos = 0; } } static const uint16_t SCOL[] = {WARN, BRIGHT, 0x001F}; for (int i = 0; i < 3; i++) { int x = 14 + i * 36; if (simonLit == i) gfx->fillCircle(x + 14, 52, 14, SCOL[i]); else gfx->drawCircle(x + 14, 52, 14, SCOL[i]); } if (simonPhase == 0) centre(88, 1, AMBER, "CLICK TO START"); else if (simonPhase == 1) { snprintf(b, sizeof(b), "WATCH LVL %d", simonLen); centre(88, 1, AMBER, b); } else if (simonPhase == 2) { snprintf(b, sizeof(b), "TURN %d/%d", simonPos, simonLen); centre(88, 1, BRIGHT, b); } else { snprintf(b, sizeof(b), "OVER: %d", simonLen - 1); centre(88, 1, WARN, b); } centre(108, 1, MID, "L / CLK / R"); }
-    else if (mode == M_BREATH) { if (!breathStart) breathStart = now; uint32_t bt = (now - breathStart) % 16000; int ph = bt / 4000; int sec = 4 - (bt % 4000) / 1000; static const char *PH[] = {"INHALE","HOLD","EXHALE","HOLD"}; setRgb(ph == 2, ph == 0, ph == 1 || ph == 2); int r = ph == 0 ? 8 + (bt % 4000) * 20 / 4000 : ph == 2 ? 28 - (bt % 4000) * 20 / 4000 : ph == 1 ? 28 : 8; gfx->drawCircle(64, 52, r, BRIGHT); gfx->drawCircle(64, 52, r > 2 ? r - 2 : r, MID); centre(88, 2, AMBER, PH[ph]); snprintf(b, sizeof(b), "%d", sec); centre(108, 2, BRIGHT, b); }
+    else if (mode == M_SIMON) { if (simonPhase == 1 && now >= simonNextAt) { if (simonShow < simonLen) { simonLit = simonSeq[simonShow]; setRgb(simonLit == 0, simonLit == 1, false); simonShow++; simonNextAt = now + 450; } else if (simonLit >= 0) { simonLit = -1; allLedsOff(); simonNextAt = now + 250; } else { simonPhase = 2; simonPos = 0; } } static const uint16_t SCOL[] = {WARN, BRIGHT, 0x001F}; for (int i = 0; i < 3; i++) { int x = 14 + i * 36; if (simonLit == i) gfx->fillCircle(x + 14, 52, 14, SCOL[i]); else gfx->drawCircle(x + 14, 52, 14, SCOL[i]); } if (simonPhase == 0) centre(88, 1, AMBER, "CLICK TO START"); else if (simonPhase == 1) { snprintf(b, sizeof(b), "WATCH LVL %d", simonLen); centre(88, 1, AMBER, b); } else if (simonPhase == 2) { snprintf(b, sizeof(b), "TURN %d/%d", simonPos, simonLen); centre(88, 1, BRIGHT, b); } else { snprintf(b, sizeof(b), "OVER: %d", simonLen - 1); centre(88, 1, WARN, b); } centre(108, 1, MID, "L / CLK / R"); }
+    else if (mode == M_BREATH) { if (!breathStart) breathStart = now; uint32_t bt = (now - breathStart) % 16000; int ph = bt / 4000; int sec = 4 - (bt % 4000) / 1000; static const char *PH[] = {"INHALE","HOLD","EXHALE","HOLD"}; setRgb(ph == 2, ph == 0, false); int r = ph == 0 ? 8 + (bt % 4000) * 20 / 4000 : ph == 2 ? 28 - (bt % 4000) * 20 / 4000 : ph == 1 ? 28 : 8; gfx->drawCircle(64, 52, r, BRIGHT); gfx->drawCircle(64, 52, r > 2 ? r - 2 : r, MID); centre(88, 2, AMBER, PH[ph]); snprintf(b, sizeof(b), "%d", sec); centre(108, 2, BRIGHT, b); }
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_SYS) {
@@ -1378,7 +1374,6 @@ void setup() {
   pinMode(TFT_RST, OUTPUT); digitalWrite(TFT_RST, LOW); delay(120); digitalWrite(TFT_RST, HIGH); delay(240);
   bus->begin(8000000); canvas->begin(8000000); tft->displayOn(); tft->invertDisplay(true); gfxReady = true; ledsDetachOff();
   playBootIntro(); setupBle();
-  { esp_pm_config_t pm = { .max_freq_mhz = 240, .min_freq_mhz = 40, .light_sleep_enable = true }; pmOk = esp_pm_configure(&pm) == ESP_OK; }
   if (autoNtp && savedSsid.length()) syncNtp(true);
   lastActivity = timerLast = swLast = pomoLast = modeEnterAt = millis(); uiDirty = true; render(millis()); flushGfx();
 }
@@ -1418,7 +1413,7 @@ void loop() {
       case M_RESIST: { int mx = resistSel == 2 ? 7 : 10; resistBand[resistSel] = wrap(resistBand[resistSel] - step, mx); break; }
       case M_METRO: metroBpm = constrain(metroBpm - step * (rep ? 5 : 1), 30, 240); break;
       case M_MORSE: if (morseQuiz) morseGuess = wrap(morseGuess + step, 26); else morseLetter = wrap(morseLetter + step, 26); break;
-      case M_SIMON: if (simonPhase == 2) { int sym = dir == 0 ? 0 : 2; simonLit = sym; setRgb(sym == 0, false, sym == 2); if (sym != simonSeq[simonPos]) { simonPhase = 3; pulseVibro(200); allLedsOff(); } else if (++simonPos >= simonLen) { if (simonLen < 32) simonSeq[simonLen++] = esp_random() % 3; simonPhase = 1; simonShow = 0; simonLit = -1; simonNextAt = now + 700; pulseVibro(50); allLedsOff(); } } break;
+      case M_SIMON: if (simonPhase == 2) { int sym = dir == 0 ? 0 : 2; simonLit = sym; setRgb(sym == 0, false, false); if (sym != simonSeq[simonPos]) { simonPhase = 3; pulseVibro(200); allLedsOff(); } else if (++simonPos >= simonLen) { if (simonLen < 32) simonSeq[simonLen++] = esp_random() % 3; simonPhase = 1; simonShow = 0; simonLit = -1; simonNextAt = now + 700; pulseVibro(50); allLedsOff(); } } break;
       case M_PHONE: if (rep) sendGb(step > 0 ? "{\"t\":\"music\",\"n\":\"volumedown\"}" : "{\"t\":\"music\",\"n\":\"volumeup\"}"); else sendGb(step > 0 ? "{\"t\":\"music\",\"n\":\"next\"}" : "{\"t\":\"music\",\"n\":\"previous\"}"); break;
       case M_TIMER: if (!timerRun) { timerSetMin = constrain(timerSetMin - step * (rep ? 5 : 1), 1, 180); timerRemain = (uint32_t)timerSetMin * 60000UL; savePrefs(); } break;
       case M_STOPWATCH: if (!swRun) swElapsed = swLap = 0; break;
@@ -1498,11 +1493,8 @@ void loop() {
   if (now - lastTick >= 80) { render(now); lastTick = now; if (canvasHash() != fbHash) flushGfx(); }
   if (screenSleeping && !bleConn && !ringing && !metroRun && !vibroOffAt && !wifiCloneActive) {
     if (!advStoppedForSleep) { if (bleInit) NimBLEDevice::getAdvertising()->stop(); radioOff(); advStoppedForSleep = true; }
-    for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) gpio_wakeup_enable((gpio_num_t)p, GPIO_INTR_HIGH_LEVEL);
-    esp_sleep_enable_gpio_wakeup(); esp_sleep_enable_timer_wakeup(400000); Serial.flush(); esp_light_sleep_start();
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO); esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER); sleepSlices++;
-  } else {
-    if (advStoppedForSleep && bleInit && !bleConn && !screenSleeping) { NimBLEDevice::getAdvertising()->start(); advStoppedForSleep = false; }
-    delay(screenSleeping ? 50 : 10);
+  } else if (advStoppedForSleep && bleInit && !bleConn && !screenSleeping) {
+    NimBLEDevice::getAdvertising()->start(); advStoppedForSleep = false;
   }
+  delay(screenSleeping ? 50 : 10);
 }
