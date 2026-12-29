@@ -1,7 +1,7 @@
-// DIONOS - Orion Watch CFW v3.1.3
-// Includes: full desc->list wipe in M_RF_MENU, LED PWM brightness (LOW/MED/MAX),
-// 3s hard reset, Wi-Fi delete, CYAN Wi-Fi icon, no BLE sleep blue-blink,
-// 99/100% battery smoothing, TIMER/STOPWATCH/ALARM/MUSIC/ALERTS wired, SPI pins intact.
+// DIONOS - Orion Watch CFW v3.1.4
+// Fixes: scrolled readable M_OPTIONS, 60s blue Wi-Fi icon, EMA-filtered steady battery,
+// clean GB() weather parser + connect handshake, full desc->list wipe,
+// LED PWM brightness (LOW/MED/MAX), 3s hard reset, SPI pins intact.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -30,7 +30,7 @@
 #include <vector>
 
 #ifndef FW_VERSION
-#define FW_VERSION "3.1.3"
+#define FW_VERSION "3.1.4"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -75,6 +75,7 @@ enum Mode { M_WATCH, M_MENU, M_TIME, M_WIFI_PICK, M_WIFI_PASS, M_SYS,
 static Mode mode = M_WATCH, cachedMode = (Mode)-1;
 static bool uiDirty = true, screenSleeping = false, gfxReady = false;
 static uint32_t lastActivity = 0, lastTick = 0, vibroOffAt = 0, modeEnterAt = 0;
+static uint32_t wifiBlueUntil = 0;
 static float animPhase = 0.0f;
 
 static const char *MENU[] = {"CLOCKS","MUSIC","APPS","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","FIND PHONE","OPTIONS"};
@@ -179,6 +180,7 @@ struct Alert { String title, body; };
 static Alert alerts[3] = {{"NO ALERTS","Waiting for BLE"},{}, {}};
 static NimBLECharacteristic *txChar = nullptr;
 static volatile bool bleConn = false;
+static volatile bool bleJustConnected = false;
 static bool bleInit = false, timeSynced = false, rtcOk = false;
 static String rxBuf;
 static String lastRx = "<none>";
@@ -248,28 +250,40 @@ static bool btnEdgePin(int pin) {
 }
 
 static float battVolts() {
+  static float filtV = -1.0f;
   uint32_t sum = 0;
-  for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BAT_ADC);
-  return (sum / 16.0f) / 1000.0f * battCal;
+  for (int i = 0; i < 32; i++) sum += analogReadMilliVolts(BAT_ADC);
+  float rawV = (sum / 32.0f) / 1000.0f * battCal;
+  if (filtV < 0.0f) filtV = rawV;
+  else filtV = (filtV * 0.90f) + (rawV * 0.10f);
+  return filtV;
 }
 static int battPct(float v) {
-  static int lastSmooth = -1;
-  if (digitalRead(CHRG_IN) == HIGH) v += 0.20f;
+  static int shownPct = -1;
+  static bool chgStable = false;
+  static uint8_t chgCount = 0;
+
+  bool chgRaw = digitalRead(CHRG_IN) == LOW;
+  if (chgRaw == chgStable) chgCount = 0;
+  else if (++chgCount >= 5) { chgStable = chgRaw; chgCount = 0; }
+
+  float effV = chgStable ? v : (v + 0.20f);
   static const struct { float v; int p; } C[] = {
     {3.30f,0},{3.50f,10},{3.60f,20},{3.70f,35},{3.80f,50},
     {3.90f,65},{4.00f,80},{4.08f,90},{4.16f,100}};
-  int raw = 100;
-  if (v <= C[0].v) raw = 0;
+  int target = 100;
+  if (effV <= C[0].v) target = 0;
   else {
-    for (int i = 1; i < 9; i++) if (v <= C[i].v) {
-      float f = (v - C[i-1].v) / (C[i].v - C[i-1].v);
-      raw = (int)(C[i-1].p + f * (C[i].p - C[i-1].p) + 0.5f);
+    for (int i = 1; i < 9; i++) if (effV <= C[i].v) {
+      float f = (effV - C[i-1].v) / (C[i].v - C[i-1].v);
+      target = (int)(C[i-1].p + f * (C[i].p - C[i-1].p) + 0.5f);
       break;
     }
   }
-  if (lastSmooth < 0 || abs(raw - lastSmooth) >= 2 || raw == 0 || raw == 100)
-    lastSmooth = raw;
-  return lastSmooth;
+  if (shownPct < 0 || target == 0 || target == 100 || abs(target - shownPct) >= 3) {
+    shownPct = target;
+  }
+  return shownPct;
 }
 
 static const int VIB_DUTY[] = {110, 185, 255};
@@ -291,10 +305,10 @@ static void ledsPwmInit() {
 static void applyNotifyLeds(bool r, bool g, bool b, bool br) {
   if (mode == M_LEDTEST || mode == M_FLASH || mode == M_SIMON || mode == M_BREATH) return;
   uint8_t d = LED_PWM_LVL[constrain(ledBright, 0, 2)];
-  ledcWrite(1,  r  ? (255 - d) : 255);  // RGB red (active-low)
-  ledcWrite(34, g  ? (255 - d) : 255);  // RGB green (active-low)
-  ledcWrite(4,  b  ? (255 - d) : 255);  // RGB blue (active-low)
-  ledcWrite(6,  br ? d : 0);            // BR red (active-high)
+  ledcWrite(1,  r  ? (255 - d) : 255);
+  ledcWrite(34, g  ? (255 - d) : 255);
+  ledcWrite(4,  b  ? (255 - d) : 255);
+  ledcWrite(6,  br ? d : 0);
 }
 static void setLeds(int level) {
   uint8_t d = LED_PWM_LVL[constrain(ledBright, 0, 2)];
@@ -310,10 +324,7 @@ static void setRgb(bool r, bool g, bool b) {
   ledcWrite(4,  b ? (255 - d) : 255);
 }
 static void allLedsOff() {
-  ledcWrite(6, 0);
-  ledcWrite(34, 255);
-  ledcWrite(1, 255);
-  ledcWrite(4, 255);
+  ledcWrite(6, 0); ledcWrite(34, 255); ledcWrite(1, 255); ledcWrite(4, 255);
   pinMode(33, INPUT); pinMode(45, INPUT);
 }
 
@@ -551,7 +562,11 @@ static bool joinWifi() {
     WiFi.begin(wifiSsids[n].c_str(), wifiPasses[n].c_str());
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 12000) delay(250);
-    if (WiFi.status() == WL_CONNECTED) { if (n) rememberWifi(wifiSsids[n], wifiPasses[n]); return true; }
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiBlueUntil = millis() + 60000UL;
+      if (n) rememberWifi(wifiSsids[n], wifiPasses[n]);
+      return true;
+    }
   }
   rfStatus = "WIFI CONN FAIL"; radioOff(); return false;
 }
@@ -977,18 +992,25 @@ static void handleBle(const String &raw) {
   String line = raw; line.trim();
   if (line.length()) { rxHist[2]=rxHist[1]; rxHist[1]=rxHist[0]; rxHist[0]=line; lastRx = line; rxPackets++; if (mode == M_ALERTS) uiDirty = true; }
   if (!line.length()) return; wakeTouch(millis());
-  if (line.equalsIgnoreCase("hello")) { if (bleConn && txChar) { txChar->setValue((const uint8_t *)"hello;", 6); txChar->notify(); } return; }
+  if (line.equalsIgnoreCase("hello")) {
+    if (bleConn && txChar) { txChar->setValue((const uint8_t *)"hello;", 6); txChar->notify(); }
+    return;
+  }
   int t = line.indexOf("setTime("), e = line.indexOf(')', t);
   if (t >= 0 && e > t) { applyEpoch((time_t)line.substring(t + 8, e).toDouble()); return; }
-  if (line.startsWith("GB(")) line = line.substring(3);
-  if (line.endsWith(")")) line.remove(line.length() - 1);
+  if (line.startsWith("GB(")) {
+    line = line.substring(3);
+    int lastBrace = line.lastIndexOf('}');
+    if (lastBrace >= 0) line = line.substring(0, lastBrace + 1);
+  }
   String type = jsonField(line, "t"), title = jsonField(line, "title"), body = jsonField(line, "body"), src = jsonField(line, "src");
   if (type == "weather" || line.indexOf("\"temp\"") >= 0) {
     float tk = jsonNum(line, "temp", 999);
     if (tk < 900) wxTempC = tk > 100 ? (int)lroundf(tk - 273.15f) : (int)lroundf(tk);
     wxHum = (int)jsonNum(line, "hum", wxHum);
     wxRain = constrain((int)lroundf(jsonNum(line, "rain", wxRain)), -1, 100);
-    String txt = jsonField(line, "txt"); if (txt.length()) wxCond = txt;
+    String txt = jsonField(line, "txt"); if (!txt.length()) txt = jsonField(line, "cond");
+    if (txt.length()) wxCond = txt;
     String loc = jsonField(line, "loc"); if (loc.length()) wxLoc = loc;
     wxAt = millis(); uiDirty = true; return;
   }
@@ -1000,13 +1022,18 @@ static void handleBle(const String &raw) {
   if (title.length() || body.length()) { alertId = (long)jsonNum(line, "id", 0); alertReply = line.indexOf("\"reply\":true") >= 0; pushAlert(title, body); mode = M_ALERTS; uiDirty = true; }
 }
 class SrvCb : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer *, NimBLEConnInfo &) override { bleConn = true; uiDirty = true; }
+  void onConnect(NimBLEServer *, NimBLEConnInfo &) override { bleConn = true; bleJustConnected = true; uiDirty = true; }
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override { bleConn = false; uiDirty = true; }
 };
 class RxCb : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &) override {
     NimBLEAttValue v = c->getValue(); rxBytes += v.size(); rxChunks++; String chunk((const char *)v.data(), v.size());
-    for (char ch : chunk) { if (ch == ';' || ch == '\n' || ch == '\r') { if (rxBuf.length()) { handleBle(rxBuf); rxBuf = ""; } } else if ((rxBuf += ch).length() > 512) rxBuf = ""; }
+    for (char ch : chunk) {
+      if (ch == ';' || ch == '\n' || ch == '\r') {
+        if (rxBuf.length()) { handleBle(rxBuf); rxBuf = ""; }
+      } else if ((rxBuf += ch).length() > 512) rxBuf = "";
+    }
+    if (rxBuf.startsWith("{") && rxBuf.endsWith("}")) { handleBle(rxBuf); rxBuf = ""; }
   }
 };
 static void setupBle() {
@@ -1065,7 +1092,9 @@ static void statIcons() {
   Ico list[8]; int n = 0;
   if (bleConn) list[n++] = {0, CYAN};
   else if (bleInit) list[n++] = {0, MID};
-  if (WiFi.status() == WL_CONNECTED) list[n++] = {1, CYAN};
+  bool wifiLive = WiFi.status() == WL_CONNECTED;
+  bool wifiRecent = !wifiLive && wifiBlueUntil && (int32_t)(millis() - wifiBlueUntil) < 0;
+  if (wifiLive || wifiRecent) list[n++] = {1, CYAN};
   else if (wifiCount) list[n++] = {1, DIM};
   if (alarmOn) list[n++] = {2, AMBER};
   if (timerRun) list[n++] = {3, CYAN};
@@ -1112,7 +1141,8 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
   int pct = battPct(vbat);
   int iconKey = (bleConn ? 1 : 0) | (WiFi.status() == WL_CONNECTED ? 2 : 0) |
                 (alarmOn ? 4 : 0) | (timerRun ? 8 : 0) | (vibOn ? 16 : 0) |
-                (digitalRead(CHRG_IN) == LOW ? 32 : 0) | (musPlaying ? 64 : 0);
+                (digitalRead(CHRG_IN) == LOW ? 32 : 0) | (musPlaying ? 64 : 0) |
+                ((wifiBlueUntil && (int32_t)(now - wifiBlueUntil) < 0) ? 128 : 0);
 
   if (full) {
     static const char *DAYS[] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
@@ -1235,10 +1265,25 @@ static void render(uint32_t now) {
     uint32_t key = (autoNtp ? 1U : 0U) | (vibOn ? 2U : 0U) | ((uint32_t)autoOffIdx << 4) |
                    ((uint32_t)(battCal * 100) << 8) | ((uint32_t)vibStr << 20) |
                    ((uint32_t)brightIdx << 24) | ((uint32_t)ledBright << 28);
-    bool entering = cachedMode != mode; if (entering) frame("OPTIONS");
-    if (entering || key != cachedStateKey || optCur != cachedCursor) {
-      for (int i = 0; i < 13; i++) menuRow(22 + i * 7, 6, i == 12 ? WARN : i == optCur ? AMBER : BRIGHT, lines[i], i == optCur);
-      cachedCursor = optCur; cachedStateKey = key;
+    static int lastStart = -1;
+    const int total = 13, vis = 7;
+    int start = constrain(optCur - 3, 0, total - vis);
+    bool entering = cachedMode != mode;
+    if (entering) { frame("OPTIONS"); lastStart = -1; cachedCursor = -1; }
+    if (entering || key != cachedStateKey || start != lastStart) {
+      gfx->fillRect(5, 21, 118, 100, BG);
+      for (int r = 0; r < vis; r++) {
+        int idx = start + r;
+        menuRow(25 + r * 13, 11, idx == 12 ? WARN : idx == optCur ? AMBER : BRIGHT, lines[idx], idx == optCur);
+      }
+      if (start > 0) centre(20, 1, MID, "^");
+      if (start + vis < total) centre(114, 1, MID, "v");
+      lastStart = start; cachedCursor = optCur; cachedStateKey = key;
+    } else if (optCur != cachedCursor) {
+      if (cachedCursor >= start && cachedCursor < start + vis)
+        menuRow(25 + (cachedCursor - start) * 13, 11, cachedCursor == 12 ? WARN : BRIGHT, lines[cachedCursor], false);
+      menuRow(25 + (optCur - start) * 13, 11, optCur == 12 ? WARN : AMBER, lines[optCur], true);
+      cachedCursor = optCur;
     }
     cachedMode = mode; uiDirty = false; return;
   }
@@ -1305,15 +1350,12 @@ static void render(uint32_t now) {
     char b[40]; frame(APPS[appCur]);
     if (mode == M_SUBNET) {
       snprintf(b, sizeof(b), "%d.%d.%d.%d/%d", subnetOct[0], subnetOct[1], subnetOct[2], subnetOct[3], subnetCidr);
-      centre(28, 1, AMBER, b);
-      centre(42, 1, MID, subnetStep < 4 ? String("EDIT OCTET ") + (subnetStep + 1) : "EDIT CIDR");
+      centre(28, 1, AMBER, b); centre(42, 1, MID, subnetStep < 4 ? String("EDIT OCTET ") + (subnetStep + 1) : "EDIT CIDR");
       uint32_t ip = ((uint32_t)subnetOct[0] << 24) | ((uint32_t)subnetOct[1] << 16) | ((uint32_t)subnetOct[2] << 8) | subnetOct[3];
       uint32_t mask = subnetCidr ? (0xFFFFFFFFUL << (32 - subnetCidr)) : 0;
       uint32_t net = ip & mask, bc = net | ~mask;
-      snprintf(b, sizeof(b), "NET %lu.%lu.%lu.%lu", net >> 24 & 255, net >> 16 & 255, net >> 8 & 255, net & 255);
-      centre(58, 1, BRIGHT, b);
-      snprintf(b, sizeof(b), "BC  %lu.%lu.%lu.%lu", bc >> 24 & 255, bc >> 16 & 255, bc >> 8 & 255, bc & 255);
-      centre(72, 1, BRIGHT, b);
+      snprintf(b, sizeof(b), "NET %lu.%lu.%lu.%lu", net >> 24 & 255, net >> 16 & 255, net >> 8 & 255, net & 255); centre(58, 1, BRIGHT, b);
+      snprintf(b, sizeof(b), "BC  %lu.%lu.%lu.%lu", bc >> 24 & 255, bc >> 16 & 255, bc >> 8 & 255, bc & 255); centre(72, 1, BRIGHT, b);
       centre(108, 1, MID, "L/R:ADJ CLK:NEXT");
     } else if (mode == M_HEX) {
       snprintf(b, sizeof(b), "DEC %ld", hexVal); centre(34, 1, BRIGHT, b);
@@ -1322,32 +1364,23 @@ static void render(uint32_t now) {
       centre(70, 1, MID, bin); centre(100, 1, MID, "L/R:+/- HOLD:FAST");
     } else if (mode == M_POMO) {
       snprintf(b, sizeof(b), "%02lu:%02lu", (unsigned long)(pomoRemain / 60000), (unsigned long)((pomoRemain / 1000) % 60));
-      centre(40, 3, pomoBreak ? AMBER : BRIGHT, b);
-      centre(76, 1, MID, pomoBreak ? "BREAK" : "FOCUS");
-      centre(96, 1, MID, pomoRun ? "CLK:PAUSE" : "CLK:START");
+      centre(40, 3, pomoBreak ? AMBER : BRIGHT, b); centre(76, 1, MID, pomoBreak ? "BREAK" : "FOCUS"); centre(96, 1, MID, pomoRun ? "CLK:PAUSE" : "CLK:START");
     } else if (mode == M_AGENDA) {
       centre(46, 1, agendaTitle.length() ? AMBER : MID, agendaTitle.length() ? agendaTitle.substring(0, 20) : String("NO EVENTS YET"));
       centre(66, 1, MID, agendaWhen.length() ? agendaWhen : String("BLE CAL SYNC"));
     } else if (mode == M_BATGRAPH) {
       gfx->drawRect(14, 30, 100, 70, MID);
-      for (int i = 1; i < batHistN; i++)
-        gfx->drawLine(14 + (i - 1) * 100 / 47, 100 - batHist[i - 1] * 70 / 100,
-                      14 + i * 100 / 47, 100 - batHist[i] * 70 / 100, BRIGHT);
+      for (int i = 1; i < batHistN; i++) gfx->drawLine(14 + (i - 1) * 100 / 47, 100 - batHist[i - 1] * 70 / 100, 14 + i * 100 / 47, 100 - batHist[i] * 70 / 100, BRIGHT);
       snprintf(b, sizeof(b), "NOW %d%% PTS %d", battPct(vbat), batHistN); centre(110, 1, MID, b);
     } else if (mode == M_TOTP) {
-      centre(38, 3, BRIGHT, totpCode());
-      int rem = 30 - (int)(time(nullptr) % 30);
-      gfx->fillRect(14, 76, rem * 100 / 30, 8, AMBER);
+      centre(38, 3, BRIGHT, totpCode()); int rem = 30 - (int)(time(nullptr) % 30); gfx->fillRect(14, 76, rem * 100 / 30, 8, AMBER);
     } else if (mode == M_PASSGEN) {
       if (!genPass.length()) centre(54, 1, MID, "CLK: GENERATE");
       else { centre(44, 1, AMBER, genPass.substring(0, 16)); centre(60, 1, AMBER, genPass.substring(16)); centre(92, 1, MID, "CLK: NEW PASS"); }
     } else if (mode == M_DICE) {
-      snprintf(b, sizeof(b), "%d", diceVal); centre(34, 4, BRIGHT, b);
-      centre(82, 1, AMBER, coinVal ? "COIN: HEADS" : "COIN: TAILS");
-      centre(104, 1, MID, "CLK: ROLL + FLIP");
+      snprintf(b, sizeof(b), "%d", diceVal); centre(34, 4, BRIGHT, b); centre(82, 1, AMBER, coinVal ? "COIN: HEADS" : "COIN: TAILS"); centre(104, 1, MID, "CLK: ROLL + FLIP");
     } else if (mode == M_METRO) {
-      snprintf(b, sizeof(b), "%d", metroBpm); centre(36, 3, BRIGHT, b);
-      centre(74, 1, MID, "BPM"); centre(96, 1, MID, metroRun ? "CLK: STOP" : "CLK: START");
+      snprintf(b, sizeof(b), "%d", metroBpm); centre(36, 3, BRIGHT, b); centre(74, 1, MID, "BPM"); centre(96, 1, MID, metroRun ? "CLK: STOP" : "CLK: START");
     } else if (mode == M_MORSE) {
       static const char *MORSE[] = {".-","-...","-.-.","-..",".","..-.","--.","....","..",".---","-.-",".-..","--","-.","---",".--.","--.-",".-.","...","-","..-","...-",".--","-..-","-.--","--.."};
       if (morseQuiz) { centre(34, 2, AMBER, "?"); centre(62, 2, BRIGHT, String((char)('A' + morseGuess))); centre(100, 1, MID, "L/R:GUESS CLK:CHECK"); }
@@ -1456,6 +1489,15 @@ void setup() {
 
 void loop() {
   uint32_t now = millis();
+  if (bleJustConnected) {
+    bleJustConnected = false;
+    float v = battVolts();
+    char st[72];
+    snprintf(st, sizeof(st), "{\"t\":\"status\",\"bat\":%d,\"volt\":%.2f,\"chg\":%d}",
+             battPct(v), v, digitalRead(CHRG_IN) == LOW ? 1 : 0);
+    sendGb("hello;");
+    sendGb(st);
+  }
   if (vibroOffAt && (int32_t)(now - vibroOffAt) >= 0) { vibroWrite(false); vibroOffAt = 0; }
   updateClocks(now);
   ledUpdate(now);
