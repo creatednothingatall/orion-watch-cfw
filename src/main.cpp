@@ -1,6 +1,7 @@
-// DIONOS - Orion Watch CFW v4.0.7
-// Based on v4.0.6 baseline (avoids v4.0.4/v4.0.5 boot loop).
-// Adds: CALIB_EN (IO10) auto-calibration using TL431 2.50V reference & removes BAT CAL from OPTIONS.
+// DIONOS - Orion Watch CFW v4.0.8
+// Based on v4.0.7 baseline.
+// Changes: Clean solid-black theme (no horizontal scanlines on frame() or boot intro).
+// Keeps: CALIB_EN (IO10) auto-calibration, no BAT CAL in OPTIONS, sleep-safe charger LED, non-detaching LED TEST.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -30,7 +31,7 @@
 #include <vector>
 
 #ifndef FW_VERSION
-#define FW_VERSION "4.0.7"
+#define FW_VERSION "4.0.8"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -437,7 +438,7 @@ static uint32_t canvasHash() {
 }
 static void flushGfx() { if (gfxReady) { canvas->flush(); fbHash = canvasHash(); } }
 
-// ---------- drawing (Pip-Boy v4.0.7 + 3D boot + scan progress) ----------
+// ---------- drawing (Clean Pip-Boy v4.0.8 + 3D boot + scan progress) ----------
 static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
   gfx->setTextWrap(false);
   gfx->setTextSize(size); gfx->setTextColor(col, BG);
@@ -453,7 +454,6 @@ static void frame(const char *title) {
   gfx->fillRect(5, 5, 118, 14, DIM);
   gfx->drawFastHLine(4, 19, 120, BRIGHT);
   centre(8, 1, AMBER, title);
-  for (int y = 22; y < 122; y += 4) gfx->drawFastHLine(6, y, 116, 0x0120);
 }
 static void drawScanProgress(const char *title, const char *status, int pct) {
   lastActivity = millis();
@@ -494,7 +494,6 @@ static void playBootIntro() {
   while (millis() - t0 < totalMs) {
     uint32_t el = millis() - t0;
     gfx->fillScreen(BG);
-    for (int y = 20; y < 110; y += 16) gfx->drawFastHLine(6, y, 116, DIM);
     if (el < traceMs) {
       float f = (float)el / (float)traceMs * NUM_SEGS;
       int done = (int)f; float frac = f - done;
