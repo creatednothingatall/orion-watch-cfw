@@ -1,9 +1,9 @@
-// DIONOS - Orion Watch CFW v4.0.4
-// Fixes: schematic LED pinout (LED_PINS {6, 48, 26, 45}, RGB_PINS {1, 4, 34}),
-// sleep-safe charger LED indicator, glitch-free LED TEST PWM.
-// Keeps: state-locked battery gauge, Pip-Boy green/amber overhaul, 3D extruded stroke boot intro,
-// APP SLEEP 3M in OPTIONS, live scanning progress bars, clean weather HUD (no "Current 1"),
-// Hard Reset NO -> watch face, WoL picker, Wi-Fi Scan detail view, WIFI CLONE SoftAP, SPI pins intact.
+// DIONOS - Orion Watch CFW v4.0.5
+// Fixes: leaves GPIO 45 completely untouched (no attach/detach/pinMode/write) to stop v4.0.4 boot loop.
+// Keeps: LED PWM pins {6, 48, 26}, RGB_PINS {1, 4, 34}, sleep-safe charger LED, state-locked battery gauge,
+// Pip-Boy green/amber overhaul, 3D extruded stroke boot intro, APP SLEEP 3M in OPTIONS,
+// live scanning progress bars, clean weather HUD (no "Current 1"), Hard Reset NO -> watch face,
+// WoL picker, Wi-Fi Scan detail view, WIFI CLONE SoftAP, SPI pins intact.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -33,7 +33,7 @@
 #include <vector>
 
 #ifndef FW_VERSION
-#define FW_VERSION "4.0.4"
+#define FW_VERSION "4.0.5"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -45,7 +45,8 @@ static constexpr int POWEROFF = 21;                  // unused for safety
 static constexpr int CHRG_IN = 37;                   // input only, do not drive
 static constexpr int VIBRO = 41;                     // was 37 in error
 static constexpr int LEVER_R = 38, LEVER_PUSH = 39, LEVER_L = 40;
-static constexpr int LED_PINS[4] = {6, 48, 26, 45};  // LED1..LED4, active-HIGH
+static constexpr int LED_PINS[4] = {6, 48, 26, 45};  // reference only; IO45 is NEVER driven in FW
+static constexpr int LED_PWM_PINS[3] = {6, 48, 26};  // active-HIGH PWM LEDs (IO45 excluded)
 static constexpr int RGB_PINS[3] = {1, 4, 34};       // RGB_R, RGB_G, RGB_B, active-LOW
 static constexpr uint8_t RTC_ADDR = 0x51;
 
@@ -333,19 +334,19 @@ static void pulseVibro(uint16_t ms = 35) {
 }
 static void vibroStop() { vibroWrite(false); vibroOffAt = 0; }
 
-// Schematic LED shutdown (LED1..LED4 active-HIGH, RGB_R/G/B active-LOW)
+// Schematic LED shutdown (IO45 left completely untouched)
 static void ledsDetachOff() {
   if (ledPwmAttached) {
-    for (int p : LED_PINS) ledcDetach(p);
+    for (int p : LED_PWM_PINS) ledcDetach(p);
     for (int p : RGB_PINS) ledcDetach(p);
     ledPwmAttached = false;
   }
-  for (int p : LED_PINS) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  for (int p : LED_PWM_PINS) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
   for (int p : RGB_PINS) { pinMode(p, OUTPUT); digitalWrite(p, HIGH); }
 }
 static void ledsPwmInit() {
   if (ledPwmAttached) return;
-  for (int p : LED_PINS) { ledcAttach(p, 5000, 8); ledcWrite(p, 0); }
+  for (int p : LED_PWM_PINS) { ledcAttach(p, 5000, 8); ledcWrite(p, 0); }
   for (int p : RGB_PINS) { ledcAttach(p, 5000, 8); ledcWrite(p, 255); }
   ledPwmAttached = true;
 }
@@ -356,13 +357,13 @@ static void applyNotifyLeds(bool r, bool g, bool b, bool br) {
   ledcWrite(RGB_PINS[0], r ? (255 - d) : 255);
   ledcWrite(RGB_PINS[1], g ? (255 - d) : 255);
   ledcWrite(RGB_PINS[2], b ? (255 - d) : 255);
-  for (int p : LED_PINS) ledcWrite(p, br ? d : 0);
+  for (int p : LED_PWM_PINS) ledcWrite(p, br ? d : 0);
 }
 static void setLeds(int level, bool allowDetach = true) {
   if (level <= 0 && allowDetach) { ledsDetachOff(); return; }
   ledsPwmInit();
   uint8_t d = LED_PWM_LVL[constrain(ledBright, 0, 2)];
-  for (int i = 0; i < 4; i++) ledcWrite(LED_PINS[i], level > i ? d : 0);
+  for (int i = 0; i < 3; i++) ledcWrite(LED_PWM_PINS[i], level > i ? d : 0);
 }
 static void setRgb(bool r, bool g, bool b) {
   if (!r && !g && !b) {
@@ -415,7 +416,7 @@ static uint32_t canvasHash() {
 }
 static void flushGfx() { if (gfxReady) { canvas->flush(); fbHash = canvasHash(); } }
 
-// ---------- drawing (Pip-Boy v4.0.4 + 3D boot + scan progress) ----------
+// ---------- drawing (Pip-Boy v4.0.5 + 3D boot + scan progress) ----------
 static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
   gfx->setTextWrap(false);
   gfx->setTextSize(size); gfx->setTextColor(col, BG);
@@ -1675,9 +1676,9 @@ static void render(uint32_t now) {
       centre(40, 2, AMBER, navDist.length() ? navDist.substring(0, 10) : String("NO NAV"));
       centre(66, 1, BRIGHT, navInstr.length() ? navInstr.substring(0, 20) : String("WAIT PHONE NAV"));
     } else if (mode == M_LEDTEST) {
-      int step = (now / 800) % 5;
+      int step = (now / 800) % 4;
       setLeds(step, false);
-      snprintf(b, sizeof(b), "LEDS %d/4", step); centre(52, 2, AMBER, b);
+      snprintf(b, sizeof(b), "LEDS %d/3", step); centre(52, 2, AMBER, b);
       centre(82, 1, BRIGHT, String("BRI: ") + LED_BRIGHT_L[ledBright]);
     } else if (mode == M_UNIT) {
       static const struct { const char *from, *to; float f, add; } U[] = {
