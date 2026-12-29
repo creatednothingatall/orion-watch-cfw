@@ -1,6 +1,6 @@
-// DIONOS - Orion Watch CFW v4.0.6
-// Based on v4.0.3 baseline (avoids v4.0.4/v4.0.5 boot loop).
-// Adds only: sleep-safe charger LED indicator + non-detaching LED TEST PWM.
+// DIONOS - Orion Watch CFW v4.0.7
+// Based on v4.0.6 baseline (avoids v4.0.4/v4.0.5 boot loop).
+// Adds: CALIB_EN (IO10) auto-calibration using TL431 2.50V reference & removes BAT CAL from OPTIONS.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -30,13 +30,14 @@
 #include <vector>
 
 #ifndef FW_VERSION
-#define FW_VERSION "4.0.6"
+#define FW_VERSION "4.0.7"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
 static constexpr int TFT_BL = 36, TFT_RST = 17, TFT_DC = 18;
 static constexpr int TFT_MOSI = 19, TFT_SCK = 20;
 static constexpr int BAT_ADC = 12, USB_DETECT = 13, BTN_BACK = 14;
+static constexpr int CALIB_EN = 10;                  // switches Q6A + TL431DBZ 2.50V reference
 static constexpr int I2C_SDA = 8, I2C_SCL = 9;
 static constexpr int POWEROFF = 21;                  // unused for safety
 static constexpr int CHRG_IN = 37;                   // input only, do not drive
@@ -271,6 +272,26 @@ static bool isAppOrRfMode(Mode m) {
   return m != M_WATCH && m != M_MENU && m != M_OPTIONS && m != M_CLOCKS && m != M_ALERTS && m != M_REPLY;
 }
 
+static float calibrateBatteryAdc() {
+  if (digitalRead(CHRG_IN) == LOW) return battCal;
+  digitalWrite(CALIB_EN, HIGH);
+  delay(5);
+
+  uint32_t sum = 0;
+  for (int i = 0; i < 32; i++) sum += analogReadMilliVolts(BAT_ADC);
+
+  digitalWrite(CALIB_EN, LOW);
+
+  float refPinV = (sum / 32.0f) / 1000.0f;
+  if (refPinV > 0.35f && refPinV < 1.20f) {
+    float newCal = 2.50f / refPinV;
+    if (newCal >= 3.50f && newCal <= 5.00f) {
+      battCal = newCal;
+      return battCal;
+    }
+  }
+  return battCal;
+}
 static float battVolts() {
   static float filtV = -1.0f;
   uint32_t sum = 0;
@@ -416,7 +437,7 @@ static uint32_t canvasHash() {
 }
 static void flushGfx() { if (gfxReady) { canvas->flush(); fbHash = canvasHash(); } }
 
-// ---------- drawing (Pip-Boy v4.0.6 + 3D boot + scan progress) ----------
+// ---------- drawing (Pip-Boy v4.0.7 + 3D boot + scan progress) ----------
 static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
   gfx->setTextWrap(false);
   gfx->setTextSize(size); gfx->setTextColor(col, BG);
@@ -614,7 +635,7 @@ static void savePrefs() {
   prefs.putInt("wcnt", wifiCount);
   for (int i = 0; i < 8; i++) { char k[5]; snprintf(k,5,"ws%d",i); prefs.putString(k, wifiSsids[i]); snprintf(k,5,"wp%d",i); prefs.putString(k, wifiPasses[i]); }
   prefs.putBool("alm_en", alarmOn); prefs.putInt("alm_h", alarmH); prefs.putInt("alm_m", alarmM);
-  prefs.putInt("tmr_m", timerSetMin); prefs.putFloat("bcal", battCal); prefs.putInt("vstr", vibStr);
+  prefs.putInt("tmr_m", timerSetMin); prefs.putInt("vstr", vibStr);
   prefs.end();
 }
 static void loadPrefs() {
@@ -625,13 +646,12 @@ static void loadPrefs() {
   wifiCount = constrain(prefs.getInt("wcnt", 0), 0, 8);
   for (int i = 0; i < 8; i++) { char k[5]; snprintf(k,5,"ws%d",i); wifiSsids[i] = prefs.getString(k, ""); snprintf(k,5,"wp%d",i); wifiPasses[i] = prefs.getString(k, ""); }
   alarmOn = prefs.getBool("alm_en", false); alarmH = prefs.getInt("alm_h", 7); alarmM = prefs.getInt("alm_m", 0);
-  timerSetMin = prefs.getInt("tmr_m", 5); battCal = prefs.getFloat("bcal", 4.30f); vibStr = prefs.getInt("vstr", 1);
+  timerSetMin = prefs.getInt("tmr_m", 5); vibStr = prefs.getInt("vstr", 1);
   prefs.end();
   brightIdx = constrain(brightIdx, 0, 3); ledBright = constrain(ledBright, 0, 2); vibStr = constrain(vibStr, 0, 2);
   autoOffIdx = constrain(autoOffIdx, 0, 3); appSleepIdx = constrain(appSleepIdx, 0, 3);
   alarmH = constrain(alarmH, 0, 23); alarmM = constrain(alarmM, 0, 59); timerSetMin = constrain(timerSetMin, 1, 180);
   timerRemain = (uint32_t)timerSetMin * 60000UL;
-  if (battCal < 3.5f || battCal > 5.0f || fabsf(battCal - 4.34f) < 0.001f) battCal = 4.30f;
   if (!wifiCount && savedSsid.length()) { wifiSsids[0] = savedSsid; wifiPasses[0] = savedPass; wifiCount = 1; }
   if (wifiCount) { savedSsid = wifiSsids[0]; savedPass = wifiPasses[0]; }
 }
@@ -1530,19 +1550,18 @@ static void render(uint32_t now) {
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_OPTIONS) {
-    char calBuf[20]; snprintf(calBuf, sizeof(calBuf), "BAT CAL: %.2f", battCal);
-    String lines[14] = {
+    String lines[13] = {
       "WIFI SETUP", String("SAVED WIFI: ") + wifiCount, String("AUTO NTP: ") + (autoNtp ? "ON" : "OFF"),
       String("VIB: ") + (vibOn ? "ON" : "OFF"), String("VIB STR: ") + VIB_STR_L[vibStr],
       String("BACKLIGHT: ") + BRIGHT_L[brightIdx], String("LED BRI: ") + LED_BRIGHT_L[ledBright],
       String("SLEEP: ") + AUTO_OFF_L[autoOffIdx], String("APP SLEEP: ") + APP_SLEEP_L[appSleepIdx],
-      calBuf, "OTA UPDATE", "HARD RESET", "REBOOT WATCH", "SLEEP NOW"
+      "OTA UPDATE", "HARD RESET", "REBOOT WATCH", "SLEEP NOW"
     };
     uint32_t key = (autoNtp ? 1U : 0U) | (vibOn ? 2U : 0U) | ((uint32_t)autoOffIdx << 4) |
-                   ((uint32_t)appSleepIdx << 6) | ((uint32_t)(battCal * 100) << 8) |
-                   ((uint32_t)vibStr << 20) | ((uint32_t)brightIdx << 24) | ((uint32_t)ledBright << 28);
+                   ((uint32_t)appSleepIdx << 6) | ((uint32_t)vibStr << 20) |
+                   ((uint32_t)brightIdx << 24) | ((uint32_t)ledBright << 28);
     static int lastStart = -1;
-    const int total = 14, vis = 7;
+    const int total = 13, vis = 7;
     int start = constrain(optCur - 3, 0, total - vis);
     bool entering = cachedMode != mode;
     if (entering) { frame("OPTIONS"); lastStart = -1; cachedCursor = -1; }
@@ -1550,14 +1569,14 @@ static void render(uint32_t now) {
       gfx->fillRect(5, 21, 118, 100, BG);
       for (int r = 0; r < vis; r++) {
         int idx = start + r;
-        menuRow(25 + r * 13, 11, idx == 13 ? WARN : idx == optCur ? AMBER : BRIGHT, lines[idx], idx == optCur);
+        menuRow(25 + r * 13, 11, idx == 12 ? WARN : idx == optCur ? AMBER : BRIGHT, lines[idx], idx == optCur);
       }
       drawScrollbar(total, vis, start);
       lastStart = start; cachedCursor = optCur; cachedStateKey = key;
     } else if (optCur != cachedCursor) {
       if (cachedCursor >= start && cachedCursor < start + vis)
-        menuRow(25 + (cachedCursor - start) * 13, 11, cachedCursor == 13 ? WARN : BRIGHT, lines[cachedCursor], false);
-      menuRow(25 + (optCur - start) * 13, 11, optCur == 13 ? WARN : AMBER, lines[optCur], true);
+        menuRow(25 + (cachedCursor - start) * 13, 11, cachedCursor == 12 ? WARN : BRIGHT, lines[cachedCursor], false);
+      menuRow(25 + (optCur - start) * 13, 11, optCur == 12 ? WARN : AMBER, lines[optCur], true);
       cachedCursor = optCur;
     }
     cachedMode = mode; uiDirty = false; return;
@@ -1774,9 +1793,10 @@ static void startWifiPick() { frame("SCANNING WIFI"); centre(56, 1, BRIGHT, "PLE
 void setup() {
   ledcAttach(VIBRO, 5000, 8); ledcWrite(VIBRO, 0); ledcAttach(TFT_BL, 5000, 8); ledcWrite(TFT_BL, 255);
   for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) pinMode(p, INPUT_PULLDOWN);
+  pinMode(CALIB_EN, OUTPUT); digitalWrite(CALIB_EN, LOW);
   pinMode(CHRG_IN, INPUT_PULLUP); pinMode(USB_DETECT, INPUT_PULLDOWN);
   Serial.begin(115200); analogReadResolution(12); analogSetPinAttenuation(BAT_ADC, ADC_11db);
-  loadPrefs(); applyTz(); backlight(false); Wire.begin(I2C_SDA, I2C_SCL); readRtc();
+  loadPrefs(); calibrateBatteryAdc(); applyTz(); backlight(false); Wire.begin(I2C_SDA, I2C_SCL); readRtc();
   pinMode(TFT_RST, OUTPUT); digitalWrite(TFT_RST, LOW); delay(120); digitalWrite(TFT_RST, HIGH); delay(240);
   bus->begin(8000000); canvas->begin(8000000); tft->displayOn(); tft->invertDisplay(true); gfxReady = true; ledsDetachOff();
   playBootIntro();
@@ -1820,7 +1840,7 @@ void loop() {
       case M_MENU: menuCur = wrap(menuCur + step, countOf(MENU)); break;
       case M_CLOCKS: clockCur = wrap(clockCur + step, countOf(CLOCKS)); break;
       case M_RF_MENU: rfCur = wrap(rfCur + step, countOf(RF)); break;
-      case M_OPTIONS: optCur = wrap(optCur + step, 14); break;
+      case M_OPTIONS: optCur = wrap(optCur + step, 13); break;
       case M_REPLY: replyCur = wrap(replyCur + step, countOf(REPLIES)); break;
       case M_APPS: appCur = wrap(appCur + step, countOf(APPS)); break;
       case M_CALC: calcCur = wrap(calcCur - step, (int)strlen(CALC_KEYS)); break;
@@ -1974,10 +1994,9 @@ void loop() {
           else if (optCur == 6) { ledBright = wrap(ledBright + 1, 3); savePrefs(); ledPreviewUntil = now + 1500; ledUpdate(now); pulseVibro(45); }
           else if (optCur == 7) { autoOffIdx = wrap(autoOffIdx + 1, 4); savePrefs(); }
           else if (optCur == 8) { appSleepIdx = wrap(appSleepIdx + 1, 4); savePrefs(); }
-          else if (optCur == 9) { battCal += 0.05f; if (battCal > 4.80f) battCal = 3.80f; savePrefs(); }
-          else if (optCur == 10) { runGitHubOta(); }
-          else if (optCur == 11) { runHardReset(); }
-          else if (optCur == 12) { pulseVibro(60); delay(80); ESP.restart(); }
+          else if (optCur == 9) { runGitHubOta(); }
+          else if (optCur == 10) { runHardReset(); }
+          else if (optCur == 11) { pulseVibro(60); delay(80); ESP.restart(); }
           else { pulseVibro(80); delay(100); vibroWrite(false); backlight(false); mode = M_WATCH; }
           break;
         default: break;
