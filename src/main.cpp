@@ -1,10 +1,9 @@
-// DIONOS - Orion Watch CFW v4.0.3
-// Fixes: state-locked battery gauge (holds % on plug-in/unplug, ticks +1%/45s charging,
-// monotonic -1%/30s on battery). Keeps live voltage in SYS INFO.
-// Keeps: Pip-Boy green/amber overhaul, 3D extruded stroke boot intro, APP SLEEP 3M in OPTIONS,
-// live scanning progress bars across RF/Wi-Fi sweeps, clean weather HUD (no "Current 1"),
-// glitch-free LED TEST PWM, Hard Reset NO -> watch face, WoL picker, Wi-Fi Scan detail view,
-// WIFI CLONE SoftAP, SPI pins intact.
+// DIONOS - Orion Watch CFW v4.0.4
+// Fixes: schematic LED pinout (LED_PINS {6, 48, 26, 45}, RGB_PINS {1, 4, 34}),
+// sleep-safe charger LED indicator, glitch-free LED TEST PWM.
+// Keeps: state-locked battery gauge, Pip-Boy green/amber overhaul, 3D extruded stroke boot intro,
+// APP SLEEP 3M in OPTIONS, live scanning progress bars, clean weather HUD (no "Current 1"),
+// Hard Reset NO -> watch face, WoL picker, Wi-Fi Scan detail view, WIFI CLONE SoftAP, SPI pins intact.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -34,7 +33,7 @@
 #include <vector>
 
 #ifndef FW_VERSION
-#define FW_VERSION "4.0.3"
+#define FW_VERSION "4.0.4"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -42,12 +41,12 @@ static constexpr int TFT_BL = 36, TFT_RST = 17, TFT_DC = 18;
 static constexpr int TFT_MOSI = 19, TFT_SCK = 20;
 static constexpr int BAT_ADC = 12, USB_DETECT = 13, BTN_BACK = 14;
 static constexpr int I2C_SDA = 8, I2C_SCL = 9;
-static constexpr int POWEROFF = 21;          // unused for safety
-static constexpr int CHRG_IN = 37;           // input only, do not drive
-static constexpr int VIBRO = 41;             // was 37 in error
+static constexpr int POWEROFF = 21;                  // unused for safety
+static constexpr int CHRG_IN = 37;                   // input only, do not drive
+static constexpr int VIBRO = 41;                     // was 37 in error
 static constexpr int LEVER_R = 38, LEVER_PUSH = 39, LEVER_L = 40;
-static constexpr int LED_PINS[4] = {6, 34, 26, 45};   // active-HIGH (26/45 kept untouched)
-static constexpr int RGB_PINS[3] = {1, 4, 33};        // common anode, active-LOW
+static constexpr int LED_PINS[4] = {6, 48, 26, 45};  // LED1..LED4, active-HIGH
+static constexpr int RGB_PINS[3] = {1, 4, 34};       // RGB_R, RGB_G, RGB_B, active-LOW
 static constexpr uint8_t RTC_ADDR = 0x51;
 
 #define SVC_UUID "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
@@ -289,7 +288,6 @@ static int battPct(float v) {
   static uint32_t lastStepAt = 0;
   static bool wasCharging = false;
 
-  // Treat CHRG_IN LOW or a USB-spiked divider (> 4.25V) as charging/USB-powered
   bool charging = (digitalRead(CHRG_IN) == LOW) || (v > 4.25f);
   uint32_t now = millis();
 
@@ -314,29 +312,14 @@ static int battPct(float v) {
     return shownPct;
   }
 
-  if (charging && !wasCharging) {
-    wasCharging = true;
-    lastStepAt = now;
-    return shownPct;
-  }
-
-  if (!charging && wasCharging) {
-    wasCharging = false;
-    lastStepAt = now;
-    return shownPct;
-  }
+  if (charging && !wasCharging) { wasCharging = true; lastStepAt = now; return shownPct; }
+  if (!charging && wasCharging) { wasCharging = false; lastStepAt = now; return shownPct; }
 
   if (charging) {
-    if (shownPct < 100 && (now - lastStepAt >= 45000UL)) {
-      shownPct++;
-      lastStepAt = now;
-    }
+    if (shownPct < 100 && (now - lastStepAt >= 45000UL)) { shownPct++; lastStepAt = now; }
   } else {
     int rawPct = voltToPct(v);
-    if (rawPct < shownPct && (now - lastStepAt >= 30000UL)) {
-      shownPct--;
-      lastStepAt = now;
-    }
+    if (rawPct < shownPct && (now - lastStepAt >= 30000UL)) { shownPct--; lastStepAt = now; }
   }
   return shownPct;
 }
@@ -350,55 +333,51 @@ static void pulseVibro(uint16_t ms = 35) {
 }
 static void vibroStop() { vibroWrite(false); vibroOffAt = 0; }
 
-// Pure digital LED shutdown to prevent dim PWM leakage during sleep
+// Schematic LED shutdown (LED1..LED4 active-HIGH, RGB_R/G/B active-LOW)
 static void ledsDetachOff() {
   if (ledPwmAttached) {
-    for (int p : {6, 34, 1, 4}) ledcDetach(p);
+    for (int p : LED_PINS) ledcDetach(p);
+    for (int p : RGB_PINS) ledcDetach(p);
     ledPwmAttached = false;
   }
-  pinMode(6, OUTPUT); digitalWrite(6, LOW);
-  pinMode(34, OUTPUT); digitalWrite(34, HIGH);
-  pinMode(1, OUTPUT); digitalWrite(1, HIGH);
-  pinMode(4, OUTPUT); digitalWrite(4, HIGH);
+  for (int p : LED_PINS) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  for (int p : RGB_PINS) { pinMode(p, OUTPUT); digitalWrite(p, HIGH); }
 }
 static void ledsPwmInit() {
   if (ledPwmAttached) return;
-  for (int p : {6, 34, 1, 4}) ledcAttach(p, 5000, 8);
+  for (int p : LED_PINS) { ledcAttach(p, 5000, 8); ledcWrite(p, 0); }
+  for (int p : RGB_PINS) { ledcAttach(p, 5000, 8); ledcWrite(p, 255); }
   ledPwmAttached = true;
-  ledcWrite(6, 0); ledcWrite(34, 255); ledcWrite(1, 255); ledcWrite(4, 255);
 }
 static void applyNotifyLeds(bool r, bool g, bool b, bool br) {
   if (!r && !g && !b && !br) { ledsDetachOff(); return; }
   ledsPwmInit();
   uint8_t d = LED_PWM_LVL[constrain(ledBright, 0, 2)];
-  ledcWrite(1,  r  ? (255 - d) : 255);
-  ledcWrite(34, g  ? (255 - d) : 255);
-  ledcWrite(4,  b  ? (255 - d) : 255);
-  ledcWrite(6,  br ? d : 0);
+  ledcWrite(RGB_PINS[0], r ? (255 - d) : 255);
+  ledcWrite(RGB_PINS[1], g ? (255 - d) : 255);
+  ledcWrite(RGB_PINS[2], b ? (255 - d) : 255);
+  for (int p : LED_PINS) ledcWrite(p, br ? d : 0);
 }
 static void setLeds(int level, bool allowDetach = true) {
   if (level <= 0 && allowDetach) { ledsDetachOff(); return; }
   ledsPwmInit();
   uint8_t d = LED_PWM_LVL[constrain(ledBright, 0, 2)];
-  ledcWrite(6,  level >= 1 ? d : 0);
-  ledcWrite(34, level >= 2 ? (255 - d) : 255);
-  ledcWrite(4,  level >= 3 ? (255 - d) : 255);
-  ledcWrite(1,  level >= 4 ? (255 - d) : 255);
+  for (int i = 0; i < 4; i++) ledcWrite(LED_PINS[i], level > i ? d : 0);
 }
 static void setRgb(bool r, bool g, bool b) {
   if (!r && !g && !b) {
-    if (ledPwmAttached) { ledcWrite(1, 255); ledcWrite(34, 255); ledcWrite(4, 255); }
+    if (ledPwmAttached) { for (int p : RGB_PINS) ledcWrite(p, 255); }
     return;
   }
   ledsPwmInit();
   uint8_t d = LED_PWM_LVL[constrain(ledBright, 0, 2)];
-  ledcWrite(1,  r ? (255 - d) : 255);
-  ledcWrite(34, g ? (255 - d) : 255);
-  ledcWrite(4,  b ? (255 - d) : 255);
+  ledcWrite(RGB_PINS[0], r ? (255 - d) : 255);
+  ledcWrite(RGB_PINS[1], g ? (255 - d) : 255);
+  ledcWrite(RGB_PINS[2], b ? (255 - d) : 255);
 }
 static void allLedsOff() {
   ledsDetachOff();
-  pinMode(33, INPUT); pinMode(45, INPUT);
+  pinMode(33, INPUT);
 }
 
 static const int BL_DUTY[] = {205, 150, 80, 0};
@@ -409,7 +388,7 @@ static void backlight(bool on) {
   } else {
     ledcDetach(TFT_BL); pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, HIGH);
     if (gfxReady) { tft->displayOff(); bus->beginWrite(); bus->writeCommand(0x10); bus->endWrite(); }
-    allLedsOff();
+    if (digitalRead(CHRG_IN) != LOW) allLedsOff();
   }
   screenSleeping = !on;
 }
@@ -436,7 +415,7 @@ static uint32_t canvasHash() {
 }
 static void flushGfx() { if (gfxReady) { canvas->flush(); fbHash = canvasHash(); } }
 
-// ---------- drawing (Pip-Boy v4.0.3 + 3D boot + scan progress) ----------
+// ---------- drawing (Pip-Boy v4.0.4 + 3D boot + scan progress) ----------
 static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
   gfx->setTextWrap(false);
   gfx->setTextSize(size); gfx->setTextColor(col, BG);
@@ -1337,12 +1316,22 @@ static void updateClocks(uint32_t now) {
   if (ringing) { if ((int32_t)(now - ringEndAt) >= 0) stopRinging(); else if ((int32_t)(now - nextRingAt) >= 0) { vibroWrite(true); vibroOffAt = now + 400; nextRingAt = now + 650; } }
 }
 static void ledUpdate(uint32_t now) {
-  if (screenSleeping) { ledsDetachOff(); return; }
-  if (now < ledPreviewUntil) { applyNotifyLeds(true, true, true, true); return; }
-  if (mode == M_LEDTEST || mode == M_FLASH || mode == M_SIMON || mode == M_BREATH) return;
   static uint32_t last = 0; static int lastState = -1;
   if (now - last < 100) return; last = now;
   bool charging = digitalRead(CHRG_IN) == LOW;
+  if (screenSleeping) {
+    if (charging) {
+      bool on = (now % 2000) < 1200;
+      int st = (on ? 100 : 200) | (ledBright << 4);
+      if (st != lastState) { lastState = st; applyNotifyLeds(on, on, false, false); }
+    } else if (lastState != -2) {
+      lastState = -2;
+      ledsDetachOff();
+    }
+    return;
+  }
+  if (now < ledPreviewUntil) { applyNotifyLeds(true, true, true, true); return; }
+  if (mode == M_LEDTEST || mode == M_FLASH || mode == M_SIMON || mode == M_BREATH) return;
   bool usb = digitalRead(USB_DETECT) == HIGH && battVolts() > 4.10f;
   int pct = battPct(battVolts());
   bool r = false, g = false, b = false, br = false;
@@ -1687,8 +1676,8 @@ static void render(uint32_t now) {
       centre(66, 1, BRIGHT, navInstr.length() ? navInstr.substring(0, 20) : String("WAIT PHONE NAV"));
     } else if (mode == M_LEDTEST) {
       int step = (now / 800) % 5;
-      setLeds(step, false);  // keep PWM attached during test to avoid attach/detach glitches
-      snprintf(b, sizeof(b), "METER %d/4", step); centre(52, 2, AMBER, b);
+      setLeds(step, false);
+      snprintf(b, sizeof(b), "LEDS %d/4", step); centre(52, 2, AMBER, b);
       centre(82, 1, BRIGHT, String("BRI: ") + LED_BRIGHT_L[ledBright]);
     } else if (mode == M_UNIT) {
       static const struct { const char *from, *to; float f, add; } U[] = {
