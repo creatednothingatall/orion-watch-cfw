@@ -1,7 +1,9 @@
-// DIONOS - Orion Watch CFW v4.0.1
-// Pip-Boy green/amber overhaul, 3D extruded stroke boot intro, APP SLEEP 3M in OPTIONS,
+// DIONOS - Orion Watch CFW v4.0.2
+// Fixes: removed inverted CHRG_IN +0.20V offset & clamped battPct() to [3.20f, 4.20f].
+// Keeps: Pip-Boy green/amber overhaul, 3D extruded stroke boot intro, APP SLEEP 3M in OPTIONS,
 // live scanning progress bars across RF/Wi-Fi sweeps, clean weather HUD (no "Current 1"),
-// glitch-free LED TEST PWM, Hard Reset NO -> watch face, WoL picker, Wi-Fi Scan detail view.
+// glitch-free LED TEST PWM, Hard Reset NO -> watch face, WoL picker, Wi-Fi Scan detail view,
+// WIFI CLONE SoftAP, SPI pins intact.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -31,7 +33,7 @@
 #include <vector>
 
 #ifndef FW_VERSION
-#define FW_VERSION "4.0.1"
+#define FW_VERSION "4.0.2"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -283,17 +285,12 @@ static float battVolts() {
 }
 static int battPct(float v) {
   static int shownPct = -1;
-  static bool chgStable = false;
-  static uint8_t chgCount = 0;
-
-  bool chgRaw = digitalRead(CHRG_IN) == LOW;
-  if (chgRaw == chgStable) chgCount = 0;
-  else if (++chgCount >= 5) { chgStable = chgRaw; chgCount = 0; }
-
-  float effV = chgStable ? v : (v + 0.20f);
   static const struct { float v; int p; } C[] = {
     {3.30f,0},{3.50f,10},{3.60f,20},{3.70f,35},{3.80f,50},
     {3.90f,65},{4.00f,80},{4.08f,90},{4.16f,100}};
+
+  // Clamp USB rail spikes so charging never fakes a sudden 100% or adds a false +0.20V offset
+  float effV = constrain(v, 3.20f, 4.20f);
   int target = 100;
   if (effV <= C[0].v) target = 0;
   else {
@@ -402,7 +399,7 @@ static uint32_t canvasHash() {
 }
 static void flushGfx() { if (gfxReady) { canvas->flush(); fbHash = canvasHash(); } }
 
-// ---------- drawing (Pip-Boy v4.0.1 + 3D boot + scan progress) ----------
+// ---------- drawing (Pip-Boy v4.0.2 + 3D boot + scan progress) ----------
 static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
   gfx->setTextWrap(false);
   gfx->setTextSize(size); gfx->setTextColor(col, BG);
