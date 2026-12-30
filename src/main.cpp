@@ -2,6 +2,7 @@
 // Keeps LEDC PWM strictly on {6, 1, 4} (GPIO34 removed; GPIO4 blue enabled).
 // Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach().
 // Filters handleBle() wakes to calls/nav/alerts and raises btnEdge() debounce to 140ms.
+// Updates battPct() so charging tracks actual voltage curve (5s step) instead of 45s crawl.
 // Keeps IO26 out of PWM/probes and omits esp_pm_configure / esp_light_sleep_start().
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
@@ -326,10 +327,15 @@ static int battPct(float v) {
     }
     return 100;
   };
-  if (shownPct < 0) { shownPct = (v <= 4.25f) ? voltToPct(v) : 100; lastStepAt = now; wasCharging = charging; return shownPct; }
+  int rawPct = (v <= 4.25f) ? voltToPct(v) : 100;
+  if (shownPct < 0) { shownPct = rawPct; lastStepAt = now; wasCharging = charging; return shownPct; }
   if (charging != wasCharging) { wasCharging = charging; lastStepAt = now; return shownPct; }
-  if (charging) { if (shownPct < 100 && (now - lastStepAt >= 45000UL)) { shownPct++; lastStepAt = now; } }
-  else { int rawPct = voltToPct(v); if (rawPct < shownPct && (now - lastStepAt >= 30000UL)) { shownPct--; lastStepAt = now; } }
+  if (charging) {
+    if (rawPct > shownPct && (now - lastStepAt >= 5000UL)) { shownPct++; lastStepAt = now; }
+    else if (rawPct < shownPct && (now - lastStepAt >= 15000UL)) { shownPct--; lastStepAt = now; }
+  } else {
+    if (rawPct < shownPct && (now - lastStepAt >= 30000UL)) { shownPct--; lastStepAt = now; }
+  }
   return shownPct;
 }
 
