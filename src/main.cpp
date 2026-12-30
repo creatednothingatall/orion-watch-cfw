@@ -4,8 +4,8 @@
 // Prevents M_LEDTEST from triggering false M_CHARGE wake and fixes charge-screen re-wake.
 // Adds 1800ms hold-BTN_BACK hardware/deep-sleep shutdown.
 // Filters handleBle() wakes to calls/nav/alerts, raises btnEdge() debounce to 140ms,
-// updates battPct() (5s charging step), keeps DIONOS FW label, charge timer, degree-ring 'c' HUD,
-// BACKLIGHT OFF option, and Maps/Waze notification fallback into M_NAV.
+// updates battPct() (5s charging step), calibrates battCal fallback to 4.56f, keeps DIONOS FW label,
+// charge timer, degree-ring 'c' HUD, BACKLIGHT OFF option, and Maps/Waze fallback into M_NAV.
 // Keeps IO26 out of PWM/probes and omits esp_pm_configure / esp_light_sleep_start().
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
@@ -207,7 +207,7 @@ static int lastScroll = -1;
 static int rxBytes = 0, rxChunks = 0;
 static float cachedVolts = -1;
 static BatteryDiag batDiag{};
-static float battCal = 4.30f;
+static float battCal = 4.56f;
 
 // Charge-time tracking via voltage counter (handles charger full-voltage ceiling)
 static bool chargeActive = false;
@@ -724,7 +724,7 @@ static void loadPrefs() {
   autoOffIdx = prefs.getInt("aoff", 2); appSleepIdx = prefs.getInt("aslp", 2);
   savedSsid = prefs.getString("ssid", ""); savedPass = prefs.getString("pass", ""); autoNtp = prefs.getBool("antp", true);
   wifiCount = constrain(prefs.getInt("wcnt", 0), 0, 8);
-  for (int i = 0; i < 8; i++) { char k[5]; snprintf(k,5,"ws%d",i); wifiSsids[i] = prefs.getString(k, ""); snprintf(k,5,"wp%d",i); prefs.putString(k, wifiPasses[i]); }
+  for (int i = 0; i < 8; i++) { char k[5]; snprintf(k,5,"ws%d",i); wifiSsids[i] = prefs.getString(k, ""); snprintf(k,5,"wp%d",i); wifiPasses[i] = prefs.getString(k, ""); }
   alarmOn = prefs.getBool("alm_en", false); alarmH = prefs.getInt("alm_h", 7); alarmM = prefs.getInt("alm_m", 0);
   timerSetMin = prefs.getInt("tmr_m", 5); vibStr = prefs.getInt("vstr", 1);
   prefs.end();
