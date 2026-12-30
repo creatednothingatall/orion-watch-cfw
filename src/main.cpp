@@ -1,9 +1,10 @@
-// DIONOS - Orion Watch CFW v5.0.5
+// DIONOS - Orion Watch CFW v5.0.6
 // Keeps LEDC PWM strictly on {6, 1, 4} (GPIO34 removed; GPIO4 blue enabled).
-// Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach().
-// Filters handleBle() wakes to calls/nav/alerts and raises btnEdge() debounce to 140ms.
-// Updates battPct() so charging tracks actual voltage curve (5s step) instead of 45s crawl.
-// Adds plug-in charging splash (4s -> sleep), degree-ring + 'c' temp HUD, DIONOS FW label, charge timer,
+// Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
+// Prevents M_LEDTEST from triggering false M_CHARGE wake and fixes charge-screen re-wake.
+// Adds 1800ms hold-BTN_BACK hardware/deep-sleep shutdown.
+// Filters handleBle() wakes to calls/nav/alerts, raises btnEdge() debounce to 140ms,
+// updates battPct() (5s charging step), keeps DIONOS FW label, charge timer, degree-ring 'c' HUD,
 // BACKLIGHT OFF option, and Maps/Waze notification fallback into M_NAV.
 // Keeps IO26 out of PWM/probes and omits esp_pm_configure / esp_light_sleep_start().
 #include <Arduino.h>
@@ -17,6 +18,7 @@
 #include <esp_sntp.h>
 #include <esp_wifi.h>
 #include <esp_system.h>
+#include <esp_sleep.h>
 #include <lwip/etharp.h>
 #include <lwip/netif.h>
 #include <qrcode.h>
@@ -33,7 +35,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "5.0.5"
+#define FW_VERSION "5.0.6"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -80,6 +82,8 @@ static Mode mode = M_WATCH, cachedMode = (Mode)-1;
 static bool uiDirty = true, screenSleeping = false, gfxReady = false;
 static uint32_t lastActivity = 0, lastTick = 0, vibroOffAt = 0, modeEnterAt = 0;
 static uint32_t wifiBlueUntil = 0, ledPreviewUntil = 0, camFlashUntil = 0, chargeScreenUntil = 0;
+static uint32_t backHoldStart = 0;
+static bool backHoldTriggered = false;
 static float animPhase = 0.0f;
 
 static const char *MENU[] = {"CLOCKS","MUSIC","APPS","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","FIND PHONE","OPTIONS"};
@@ -410,7 +414,7 @@ static void allLedsOff() { ledsDetachOff(); }
 static void probeTopLedsDigital(int step, bool active) {
   static int lastPin = -1;
   int targetPin = -1;
-  if (active) {
+  if (active && mode == M_LEDTEST) {
     if (step == 4) targetPin = 45; // LED4 probe
     if (step == 5) targetPin = 33; // RGB_B probe
   }
@@ -422,6 +426,11 @@ static void probeTopLedsDigital(int step, bool active) {
     pinMode(targetPin, OUTPUT);
     digitalWrite(targetPin, LOW); // flip to HIGH if your board sinks active-HIGH
     lastPin = targetPin;
+  }
+  if (!active) {
+    pinMode(45, INPUT);
+    pinMode(33, INPUT);
+    lastPin = -1;
   }
 }
 
@@ -441,10 +450,27 @@ static void backlight(bool on) {
 static bool advStoppedForSleep = false;
 static bool wakeTouch(uint32_t now) {
   lastActivity = now;
+  if (digitalRead(CHRG_IN) == LOW) {
+    chargeScreenUntil = now + 4000UL;
+    if (mode != M_CHARGE) { mode = M_CHARGE; cachedMode = (Mode)-1; }
+  }
   if (!screenSleeping) return false;
   backlight(true); uiDirty = true;
   if (advStoppedForSleep && bleInit && !bleConn) { NimBLEDevice::getAdvertising()->start(); advStoppedForSleep = false; }
   return true;
+}
+
+static void shutdownSystemNow() {
+  probeTopLedsDigital(0, false);
+  vibroStop();
+  allLedsOff();
+  if (bleInit) NimBLEDevice::getAdvertising()->stop();
+  WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+  backlight(false);
+  pinMode(POWEROFF, OUTPUT);
+  digitalWrite(POWEROFF, HIGH);
+  delay(80);
+  esp_deep_sleep_start();
 }
 
 static uint32_t fbHash = 0;
@@ -596,7 +622,7 @@ static void rainHud(int y, float v) {
 }
 
 static void updateChargeTimer(uint32_t now, float vbat) {
-  bool charging = (digitalRead(CHRG_IN) == LOW);
+  bool charging = (digitalRead(CHRG_IN) == LOW) && (mode != M_LEDTEST);
   if (charging && !chargeActive) {
     chargeActive = true;
     chargeHitNearFull = false;
@@ -628,13 +654,15 @@ static void updateChargeTimer(uint32_t now, float vbat) {
     chargeActive = false;
     chargeHitNearFull = false;
     chargeFullSinceMs = 0;
+    chargeScreenUntil = 0;
     if (mode == M_CHARGE) {
       mode = M_WATCH;
       cachedMode = (Mode)-1;
       uiDirty = true;
     }
   }
-  if (mode == M_CHARGE && !screenSleeping && (int32_t)(now - chargeScreenUntil) >= 0) {
+  if (mode == M_CHARGE && !screenSleeping && chargeScreenUntil != 0 && (int32_t)(now - chargeScreenUntil) >= 0) {
+    chargeScreenUntil = 0;
     backlight(false);
   }
 }
@@ -696,7 +724,7 @@ static void loadPrefs() {
   autoOffIdx = prefs.getInt("aoff", 2); appSleepIdx = prefs.getInt("aslp", 2);
   savedSsid = prefs.getString("ssid", ""); savedPass = prefs.getString("pass", ""); autoNtp = prefs.getBool("antp", true);
   wifiCount = constrain(prefs.getInt("wcnt", 0), 0, 8);
-  for (int i = 0; i < 8; i++) { char k[5]; snprintf(k,5,"ws%d",i); wifiSsids[i] = prefs.getString(k, ""); snprintf(k,5,"wp%d",i); wifiPasses[i] = prefs.getString(k, ""); }
+  for (int i = 0; i < 8; i++) { char k[5]; snprintf(k,5,"ws%d",i); wifiSsids[i] = prefs.getString(k, ""); snprintf(k,5,"wp%d",i); prefs.putString(k, wifiPasses[i]); }
   alarmOn = prefs.getBool("alm_en", false); alarmH = prefs.getInt("alm_h", 7); alarmM = prefs.getInt("alm_m", 0);
   timerSetMin = prefs.getInt("tmr_m", 5); vibStr = prefs.getInt("vstr", 1);
   prefs.end();
@@ -1508,6 +1536,7 @@ void setup() {
   ledcAttach(VIBRO, 5000, 8); ledcWrite(VIBRO, 0); ledcAttach(TFT_BL, 5000, 8); ledcWrite(TFT_BL, 255);
   for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) pinMode(p, INPUT_PULLDOWN);
   pinMode(CALIB_EN, OUTPUT); digitalWrite(CALIB_EN, LOW);
+  pinMode(POWEROFF, OUTPUT); digitalWrite(POWEROFF, LOW);
   pinMode(CHRG_IN, INPUT_PULLUP); pinMode(USB_DETECT, INPUT_PULLDOWN);
   Serial.begin(115200); analogReadResolution(12); analogSetPinAttenuation(BAT_ADC, ADC_11db);
   loadPrefs(); calibrateBatteryAdc(); applyTz(); backlight(false); Wire.begin(I2C_SDA, I2C_SCL); readRtc();
@@ -1529,6 +1558,21 @@ void loop() {
   if (vibroOffAt && (int32_t)(now - vibroOffAt) >= 0) { vibroWrite(false); vibroOffAt = 0; }
   updateClocks(now); ledUpdate(now);
   if (metroRun && mode == M_METRO && (int32_t)(now - metroNext) >= 0) { pulseVibro(35); metroNext = now + 60000 / metroBpm; }
+
+  // Hold BTN_BACK for 1800ms to power off
+  bool backHeld = digitalRead(BTN_BACK) == HIGH;
+  if (backHeld) {
+    if (!backHoldStart) backHoldStart = now;
+    else if (!backHoldTriggered && (now - backHoldStart >= 1800UL)) {
+      backHoldTriggered = true;
+      frame("POWER OFF"); centre(56, 1, WARN, "SHUTTING DOWN..."); flushGfx();
+      pulseVibro(90);
+      shutdownSystemNow();
+    }
+  } else {
+    backHoldStart = 0;
+    backHoldTriggered = false;
+  }
 
   uint32_t activeTimeout = AUTO_OFF[autoOffIdx];
   if (isAppOrRfMode(mode)) { uint32_t appFloor = APP_SLEEP_MS[appSleepIdx]; if (appFloor == 0) activeTimeout = 0; else if (activeTimeout == 0 || appFloor > activeTimeout) activeTimeout = appFloor; }
@@ -1612,7 +1656,7 @@ void loop() {
     }
   }
 
-  if (btnEdge(bBack, now)) {
+  if (btnEdge(bBack, now) && !backHoldTriggered) {
     bool wasSleeping = wakeTouch(now); if (ringing) stopRinging();
     else if (!wasSleeping) {
       pulseVibro(20);
