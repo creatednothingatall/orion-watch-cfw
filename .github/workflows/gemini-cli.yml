@@ -37,7 +37,7 @@ jobs:
         run: |
           npm i -g @google/gemini-cli@latest
           REQUEST="${{ github.event.comment.body || github.event.issue.body }}"
-          timeout 180 gemini -p "Edit only the requested files for: ${REQUEST}. Keep changes minimal and do not run repo-wide scans." --yolo || true
+          timeout 180 gemini -m gemini-2.5-flash -p "Edit only the requested files for: ${REQUEST}. Keep changes minimal and do not run repo-wide scans." --yolo || true
 
       - name: Commit and push changes
         run: |
