@@ -23,6 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run Gemini CLI
         uses: google-github-actions/run-gemini-cli@v0
@@ -34,6 +35,16 @@ jobs:
             You are maintaining the Orion Watch ESP32-S3 firmware (DIONOS) in this repository.
             User request:
             ${{ github.event.comment.body || github.event.issue.body }}
-            Keep changes minimal and focused only on the files needed for this request.
-            Do not run interactive commands or broad repo-wide scans.
-            Apply the edit directly, commit your changes, or open a pull request, then post a brief summary comment.
+            Edit the files directly on disk to fulfill the request. Do not run interactive commands or broad repo-wide scans.
+
+      - name: Commit and push changes
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "gemini-cli-bot"
+            git config user.email "gemini-cli-bot@users.noreply.github.com"
+            git add -A
+            git commit -m "Apply @gemini-cli update for issue #${{ github.event.issue.number }}"
+            git push
+          else
+            echo "No file changes were made by Gemini CLI."
+          fi
