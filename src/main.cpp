@@ -5,6 +5,7 @@
 // Adds 1800ms hold-BTN_BACK hardware/deep-sleep shutdown + brownout/reset guard.
 // Raises battCal fallback to 4.85f (clamp 3.50f..5.20f) for low-reading packs.
 // Auto-scans BLE on RSSI RADAR entry + CLK rescan; expands BLE/GB nav parsing.
+// Categorised RF TOOLS and APPS submenus.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <NimBLEDevice.h>
@@ -71,8 +72,9 @@ static Arduino_GFX *gfx = canvas;
 static Preferences prefs;
 
 enum Mode { M_WATCH, M_MENU, M_TIME, M_WIFI_PICK, M_WIFI_PASS, M_SYS,
-            M_RF_MENU, M_RF_RUN, M_ALERTS, M_OPTIONS, M_CLOCKS,
-            M_TIMER, M_STOPWATCH, M_ALARM, M_PHONE, M_WIFI_DETAIL, M_REPLY, M_APPS,
+            M_RF_CAT, M_RF_MENU, M_RF_RUN, M_ALERTS, M_OPTIONS, M_CLOCKS,
+            M_TIMER, M_STOPWATCH, M_ALARM, M_PHONE, M_WIFI_DETAIL, M_REPLY,
+            M_APP_CAT, M_APPS,
             M_CALC, M_SUBNET, M_HEX, M_FLASH, M_QR, M_POMO, M_AGENDA, M_CAMERA, M_BATGRAPH,
             M_CALL, M_TOTP, M_PASSGEN, M_DICE, M_METRO, M_MORSE, M_MOON, M_NAV,
             M_WIFI_SAVED, M_LEDTEST, M_UNIT, M_RESIST, M_SIMON, M_BREATH, M_CHARGE };
@@ -87,6 +89,23 @@ static float animPhase = 0.0f;
 
 static const char *MENU[] = {"CLOCKS","MUSIC","APPS","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","FIND PHONE","OPTIONS"};
 static const char *CLOCKS[] = {"TIMER","STOPWATCH","ALARM"};
+
+// Categorised APPS
+static const char *APP_CATS[] = {"CALCULATORS","STRESS & BODY","TOOLS & RF","INFO & NAV"};
+static const char *APP_CAT_DESC[] = {
+  "Calculator, subnet, hex, unit converter and resistor.",
+  "Pomodoro, breathing, metronome and Simon memory.",
+  "Flashlight, QR Wi-Fi, camera shutter, TOTP, password, dice, Morse, LED test.",
+  "Agenda, battery graph, moon/sun and turn-by-turn nav."
+};
+static const int APP_CAT_ITEMS[4][8] = {
+  {0, 1, 2, 17, 18, -1, -1, -1},
+  {5, 20, 12, 19, -1, -1, -1, -1},
+  {3, 4, 7, 9, 10, 11, 13, 16},
+  {6, 8, 14, 15, -1, -1, -1, -1}
+};
+static const int APP_CAT_COUNTS[4] = {5, 4, 8, 4};
+
 static const char *APPS[] = {"CALCULATOR","SUBNET CALC","HEX CONV","FLASHLIGHT","QR WIFI","POMODORO","AGENDA","CAMERA","BATTERY GRAPH","TOTP","PASS GEN","DICE","METRONOME","MORSE","MOON/SUN","NAVIGATION","LED TEST","UNIT CONV","RESISTOR","SIMON","BREATHING"};
 static const char *APP_DESC[] = {
   "4x5 grid calculator. L/R moves cursor, CLK presses key.",
@@ -111,14 +130,30 @@ static const char *APP_DESC[] = {
   "Memory light game using L/CLK/R and watch LEDs.",
   "4-4-4-4 box breathing pacer with live countdown."
 };
-static int appCur = 0;
+static int appCatCur = 0, appCatIdx = 0, appCur = 0;
 static uint32_t appHoverSince = 0;
 static int appHoverCur = -1;
 static bool appDescActive = false;
 
+// Categorised RF TOOLS
+static const char *RF_CATS[] = {"WIFI TOOLS","BLUETOOTH","NETWORK","RF AUDIT"};
+static const char *RF_CAT_DESC[] = {
+  "Wi-Fi scan, channel graph, wardrive, rogue AP, evil twin, clone.",
+  "BLE scan, RSSI radar, trackers, GATT, beacon, finder, iBeacon.",
+  "Gateway ports, banners, ping, DNS, mDNS, captive, LAN, WoL.",
+  "Deauth watch, WPA handshake, probe sniff, channel busy, AP audit."
+};
+static const int RF_CAT_ITEMS[4][8] = {
+  {0, 3, 7, 10, 26, 27, -1, -1},
+  {1, 2, 5, 9, 14, 17, 19, -1},
+  {4, 11, 12, 15, 16, 18, 21, 23},
+  {6, 8, 13, 20, 22, 24, 25, -1}
+};
+static const int RF_CAT_COUNTS[4] = {6, 7, 8, 7};
+
 static const char *RF[] = {"WIFI SCAN","BLE SCAN","RSSI RADAR","CHAN GRAPH","GW PORTS","TRACKERS","DEAUTH WATCH","WARDRIVE","HANDSHAKE","GATT EXPLORE","ROGUE AP","ARP WATCH","BANNERS","PROBE SNIFF","BEACON MSG","PING GW","DNS LOOKUP","BLE FINDER","MDNS BROWSE","IBEACON","CHAN BUSY","CAPTIVE?","RF SUMMARY","LAN HOSTS","WAKE ON LAN","AP AUDIT","EVIL TWIN","WIFI CLONE"};
 template <size_t N> static constexpr int countOf(const char *const (&)[N]) { return (int)N; }
-static int menuCur = 0, clockCur = 0, rfCur = 0, optCur = 0, wifiCur = 0, rfListCur = 0;
+static int menuCur = 0, clockCur = 0, rfCatCur = 0, rfCatIdx = 0, rfCur = 0, optCur = 0, wifiCur = 0, rfListCur = 0;
 static int cachedCursor = -1;
 static uint32_t cachedStateKey = 0;
 static bool rfDetailActive = false;
@@ -414,8 +449,8 @@ static void probeTopLedsDigital(int step, bool active) {
   static int lastPin = -1;
   int targetPin = -1;
   if (active && mode == M_LEDTEST) {
-    if (step == 4) targetPin = 45; // LED4 probe
-    if (step == 5) targetPin = 33; // RGB_B probe
+    if (step == 4) targetPin = 45;
+    if (step == 5) targetPin = 33;
   }
   if (lastPin != -1 && lastPin != targetPin) {
     pinMode(lastPin, INPUT);
@@ -623,46 +658,29 @@ static void rainHud(int y, float v) {
 static void updateChargeTimer(uint32_t now, float vbat) {
   bool charging = (digitalRead(CHRG_IN) == LOW) && (mode != M_LEDTEST) && (mode != M_NAV);
   if (charging && !chargeActive) {
-    chargeActive = true;
-    chargeHitNearFull = false;
-    chargeSessionDone = false;
-    chargeStartMs = now;
-    chargeFullSinceMs = 0;
-    chargeScreenUntil = now + 4000UL;
+    chargeActive = true; chargeHitNearFull = false; chargeSessionDone = false;
+    chargeStartMs = now; chargeFullSinceMs = 0; chargeScreenUntil = now + 4000UL;
     if (screenSleeping) backlight(true);
-    mode = M_CHARGE;
-    cachedMode = (Mode)-1;
-    uiDirty = true;
+    mode = M_CHARGE; cachedMode = (Mode)-1; uiDirty = true;
   }
   if (charging && chargeActive) {
     if (vbat >= 4.05f) chargeHitNearFull = true;
     if (vbat >= 4.15f) {
       if (!chargeFullSinceMs) chargeFullSinceMs = now;
       else if (!chargeSessionDone && (now - chargeFullSinceMs >= 30000UL)) {
-        lastChargeSec = (now - chargeStartMs) / 1000UL;
-        chargeSessionDone = true;
+        lastChargeSec = (now - chargeStartMs) / 1000UL; chargeSessionDone = true;
       }
-    } else {
-      chargeFullSinceMs = 0;
-    }
+    } else chargeFullSinceMs = 0;
   }
   if (!charging && chargeActive) {
     if (!chargeSessionDone && chargeHitNearFull && (now - chargeStartMs >= 60000UL)) {
       lastChargeSec = (now - chargeStartMs) / 1000UL;
     }
-    chargeActive = false;
-    chargeHitNearFull = false;
-    chargeFullSinceMs = 0;
-    chargeScreenUntil = 0;
-    if (mode == M_CHARGE) {
-      mode = M_WATCH;
-      cachedMode = (Mode)-1;
-      uiDirty = true;
-    }
+    chargeActive = false; chargeHitNearFull = false; chargeFullSinceMs = 0; chargeScreenUntil = 0;
+    if (mode == M_CHARGE) { mode = M_WATCH; cachedMode = (Mode)-1; uiDirty = true; }
   }
   if (mode == M_CHARGE && !screenSleeping && chargeScreenUntil != 0 && (int32_t)(now - chargeScreenUntil) >= 0) {
-    chargeScreenUntil = 0;
-    backlight(false);
+    chargeScreenUntil = 0; backlight(false);
   }
 }
 static void formatChargeTime(char *out, size_t len) {
@@ -671,9 +689,7 @@ static void formatChargeTime(char *out, size_t len) {
     snprintf(out, len, "CHG: %lum%02lus", (unsigned long)(el / 60), (unsigned long)(el % 60));
   } else if (lastChargeSec > 0) {
     snprintf(out, len, "CHG: %lum%02lus", (unsigned long)(lastChargeSec / 60), (unsigned long)(lastChargeSec % 60));
-  } else {
-    snprintf(out, len, "CHG: --");
-  }
+  } else snprintf(out, len, "CHG: --");
 }
 
 static int daysFromCivil(int y, int m, int d) {
@@ -1133,6 +1149,27 @@ static void stopWiFiClone() { vibroStop(); WiFi.softAPdisconnect(true); wifiClon
 static void startWiFiClone() { if (scans.empty() || selectedNetworkIndex < 0) runWiFiSelect(); if (!scans.empty() && selectedNetworkIndex >= 0) startClone(selectedNetworkIndex); }
 static void runWiFiClone() { if (wifiCloneActive) { stopWiFiClone(); return; } runWiFiSelect(); startWiFiClone(); }
 
+static void runRfToolById(int id) {
+  rfHoverCur = -1; rfDetailActive = false; mode = M_RF_RUN;
+  if (id == 0) runWifiScan(); else if (id == 1 || id == 22) runBleScan(); else if (id == 2) { if (scans.empty()) runBleScan(); }
+  else if (id == 3) runChannelScan(); else if (id == 4) runGatewayPorts(); else if (id == 5) runTrackerScan();
+  else if (id == 6) runDeauthWatch(); else if (id == 7) runWardrive(); else if (id == 8) runHandshake();
+  else if (id == 9) runGattPick(); else if (id == 10 || id == 26) runRogueAp(); else if (id == 11) runArpWatch();
+  else if (id == 12) runBanners(); else if (id == 13) runProbeSniff(); else if (id == 14) runBeacon();
+  else if (id == 15) runPing(); else if (id == 16) runDnsPick(); else if (id == 17) runFinderPick();
+  else if (id == 18) runMdns(); else if (id == 19) runIbeacon(); else if (id == 20) runChanBusy();
+  else if (id == 21) runCaptive(); else if (id == 23) runLanHosts(); else if (id == 24) runWolDiscover();
+  else if (id == 25) runApAudit(); else if (id == 27) runWiFiClone();
+}
+static void openAppById(int id) {
+  static const Mode adest[] = {M_CALC,M_SUBNET,M_HEX,M_FLASH,M_QR,M_POMO,M_AGENDA,M_CAMERA,M_BATGRAPH,M_TOTP,M_PASSGEN,M_DICE,M_METRO,M_MORSE,M_MOON,M_NAV,M_LEDTEST,M_UNIT,M_RESIST,M_SIMON,M_BREATH};
+  if (id == 3) ledcWrite(TFT_BL, 0);
+  if (id == 16) ledsPwmInit();
+  if (id == 20) breathStart = 0;
+  if (id == 19) { simonPhase = 0; simonLit = -1; }
+  appHoverCur = -1; mode = adest[id];
+}
+
 static double calcEval(const String &e) {
   double acc = 0, cur = 0, frac = 0; char op = '+'; bool dot = false, any = false;
   auto apply = [&]() { if (op == '+') acc += cur; else if (op == '-') acc -= cur; else if (op == '*') acc *= cur; else if (op == '/') acc = cur ? acc / cur : 0; else if (op == '%') acc = cur ? fmod(acc, cur) : 0; };
@@ -1176,8 +1213,7 @@ static void sendGb(const String &msg) {
   for (size_t i = 0; i < m.length(); i += 20) { size_t n = min((size_t)20, m.length() - i); txChar->setValue((const uint8_t *)m.c_str() + i, n); txChar->notify(); if (i + n < m.length()) delay(15); }
 }
 static bool looksLikeNavAlert(const String &src, const String &title, const String &body) {
-  String blob = src + " " + title + " " + body;
-  blob.toLowerCase();
+  String blob = src + " " + title + " " + body; blob.toLowerCase();
   if (blob.indexOf("maps") >= 0 || blob.indexOf("waze") >= 0 || blob.indexOf("navigation") >= 0) return true;
   if (blob.indexOf("turn ") >= 0 || blob.indexOf("roundabout") >= 0 || blob.indexOf("exit ") >= 0 || blob.indexOf("merge ") >= 0 || blob.indexOf("head ") >= 0 || blob.indexOf("onto ") >= 0) return true;
   return false;
@@ -1216,17 +1252,9 @@ static void handleBle(const String &raw) {
     alertId = (long)jsonNum(line, "id", 0);
     alertReply = line.indexOf("\"reply\":true") >= 0;
     pushAlert(title, body);
-    if (looksLikeNavAlert(src, title, body)) {
-      navInstr = body.length() ? body : title;
-      navDist = title;
-      navEta = "";
-      mode = M_NAV;
-    } else {
-      mode = M_ALERTS;
-    }
-    cachedMode = (Mode)-1;
-    wakeTouch(millis());
-    uiDirty = true;
+    if (looksLikeNavAlert(src, title, body)) { navInstr = body.length() ? body : title; navDist = title; navEta = ""; mode = M_NAV; }
+    else mode = M_ALERTS;
+    cachedMode = (Mode)-1; wakeTouch(millis()); uiDirty = true;
   }
 }
 class SrvCb : public NimBLEServerCallbacks { void onConnect(NimBLEServer *, NimBLEConnInfo &) override { bleConn = true; bleJustConnected = true; uiDirty = true; } void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override { bleConn = false; uiDirty = true; } };
@@ -1357,19 +1385,29 @@ static void render(uint32_t now) {
   time_t s = time(nullptr); struct tm *t = localtime(&s); float vbat = battVolts();
   if (ringing) { if (!ringingDrawn) { frame(ringingLabel.c_str()); centre(48, 2, WARN, "BUZZ!"); centre(80, 1, BRIGHT, "CLK/BACK: STOP"); ringingDrawn = true; cachedMode = (Mode)-1; } return; }
   if (mode == M_CHARGE) {
-    char vb[24], pb[24];
-    frame("CHARGING");
-    gfx->fillTriangle(66, 26, 54, 46, 63, 46, AMBER);
-    gfx->fillTriangle(61, 44, 74, 44, 62, 64, AMBER);
+    char vb[24], pb[24]; frame("CHARGING");
+    gfx->fillTriangle(66, 26, 54, 46, 63, 46, AMBER); gfx->fillTriangle(61, 44, 74, 44, 62, 64, AMBER);
     snprintf(vb, sizeof(vb), "%.2fV", vbat); centre(70, 2, BRIGHT, vb);
     snprintf(pb, sizeof(pb), "%d%%  SLEEP IN %lus", battPct(vbat), (unsigned long)((chargeScreenUntil > now ? (chargeScreenUntil - now + 999) / 1000 : 0)));
-    centre(98, 1, MID, pb);
-    cachedMode = mode; uiDirty = false; return;
+    centre(98, 1, MID, pb); cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_WATCH) { drawWatch(t, vbat, now); return; }
   if (mode == M_MENU)  { drawList("MENU", MENU, countOf(MENU), menuCur, 22, 11, "> ", " <"); drawScrollbar(countOf(MENU), 9, 0); return; }
   if (mode == M_CLOCKS){ drawList("CLOCKS", CLOCKS, countOf(CLOCKS), clockCur, 36, 22, "> ", " <"); return; }
   if (mode == M_REPLY) { drawList(alertReply ? "REPLY" : "DISMISS ONLY", REPLIES, countOf(REPLIES), replyCur, 30, 15, "> ", " <"); return; }
+
+  if (mode == M_APP_CAT) {
+    drawList("APPS", APP_CATS, 4, appCatCur, 28, 20, "> ", " <");
+    gfx->fillRect(8, 108, 112, 14, BG);
+    centre(111, 1, MID, APP_CAT_DESC[appCatCur]);
+    return;
+  }
+  if (mode == M_RF_CAT) {
+    drawList("RF TOOLS", RF_CATS, 4, rfCatCur, 28, 20, "> ", " <");
+    gfx->fillRect(8, 108, 112, 14, BG);
+    centre(111, 1, MID, RF_CAT_DESC[rfCatCur]);
+    return;
+  }
 
   if (mode == M_CAMERA) {
     frame("CAMERA"); bool flashing = now < camFlashUntil;
@@ -1390,16 +1428,19 @@ static void render(uint32_t now) {
   if (mode == M_ALERTS) { frame("ALERTS"); int used = wrapText(26, 2, AMBER, alerts[0].title); wrapText(26 + used * 11 + 6, 6, BRIGHT, alerts[0].body); centre(112, 1, MID, "CLK:REPLY BACK:EX"); cachedMode = mode; uiDirty = false; return; }
 
   if (mode == M_APPS) {
+    int total = APP_CAT_COUNTS[appCatCur];
+    appCatIdx = constrain(appCatIdx, 0, total - 1);
+    appCur = APP_CAT_ITEMS[appCatCur][appCatIdx];
     bool wasDesc = appDescActive;
     if (cachedMode != M_APPS) { appHoverSince = now; appHoverCur = appCur; appDescActive = false; cachedCursor = -1; }
     else if (appCur != appHoverCur) { appHoverCur = appCur; appHoverSince = now; if (appDescActive) appDescActive = false; }
     if (now - appHoverSince < 2000) {
-      static int lastStart = -1; int total = countOf(APPS), vis = 9, start = constrain(appCur - 4, 0, max(0, total - vis));
-      auto drawRow = [&](int idx) { menuRow(23 + (idx - start) * 11, 10, idx == appCur ? AMBER : BRIGHT, String(APPS[idx]), idx == appCur); };
-      if (cachedMode != mode) { frame("APPS"); lastStart = -1; cachedCursor = -1; wasDesc = false; }
+      static int lastStart = -1; int vis = 9, start = constrain(appCatIdx - 4, 0, max(0, total - vis));
+      auto drawRow = [&](int i) { int id = APP_CAT_ITEMS[appCatCur][i]; menuRow(23 + (i - start) * 11, 10, i == appCatIdx ? AMBER : BRIGHT, String(APPS[id]), i == appCatIdx); };
+      if (cachedMode != mode) { frame(APP_CATS[appCatCur]); lastStart = -1; cachedCursor = -1; wasDesc = false; }
       if (wasDesc) { gfx->fillRect(5, 21, 118, 100, BG); lastStart = -1; cachedCursor = -1; }
-      if (start != lastStart) { gfx->fillRect(5, 21, 118, 100, BG); for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i); lastStart = start; cachedCursor = appCur; }
-      else if (appCur != cachedCursor) { if (cachedCursor >= start && cachedCursor < start + vis) drawRow(cachedCursor); drawRow(appCur); cachedCursor = appCur; }
+      if (start != lastStart) { gfx->fillRect(5, 21, 118, 100, BG); for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i); lastStart = start; cachedCursor = appCatIdx; }
+      else if (appCatIdx != cachedCursor) { if (cachedCursor >= start && cachedCursor < start + vis) drawRow(cachedCursor); drawRow(appCatIdx); cachedCursor = appCatIdx; }
       drawScrollbar(total, vis, start); cachedMode = mode; uiDirty = false; return;
     }
     appDescActive = true; frame(APPS[appCur]); wrapText(30, 6, BRIGHT, APP_DESC[appCur]); centre(112, 1, MID, "L/R:MOVE CLK:OPEN"); cachedMode = mode; uiDirty = false; return;
@@ -1440,16 +1481,19 @@ static void render(uint32_t now) {
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_RF_MENU) {
+    int total = RF_CAT_COUNTS[rfCatCur];
+    rfCatIdx = constrain(rfCatIdx, 0, total - 1);
+    rfCur = RF_CAT_ITEMS[rfCatCur][rfCatIdx];
     bool wasDesc = rfDescActive;
-    if (cachedMode != mode) { rfHoverSince = now; rfHoverCur = rfCur; rfDescScroll = -1; rfDescActive = false; cachedCursor = -1; }
+    if (cachedMode != M_RF_MENU) { rfHoverSince = now; rfHoverCur = rfCur; rfDescScroll = -1; rfDescActive = false; cachedCursor = -1; }
     else if (rfCur != rfHoverCur) { rfHoverCur = rfCur; rfHoverSince = now; rfDescScroll = -1; if (rfDescActive) rfDescActive = false; }
     if (now - rfHoverSince < 2000) {
-      static int lastStart = -1; int total = countOf(RF), vis = 9, start = constrain(rfCur - 4, 0, max(0, total - vis));
-      auto drawRow = [&](int idx) { menuRow(23 + (idx - start) * 11, 10, idx == rfCur ? AMBER : BRIGHT, String(RF[idx]), idx == rfCur); };
-      if (cachedMode != mode) { frame("RF TOOLS"); lastStart = -1; cachedCursor = -1; wasDesc = false; }
+      static int lastStart = -1; int vis = 9, start = constrain(rfCatIdx - 4, 0, max(0, total - vis));
+      auto drawRow = [&](int i) { int id = RF_CAT_ITEMS[rfCatCur][i]; menuRow(23 + (i - start) * 11, 10, i == rfCatIdx ? AMBER : BRIGHT, String(RF[id]), i == rfCatIdx); };
+      if (cachedMode != mode) { frame(RF_CATS[rfCatCur]); lastStart = -1; cachedCursor = -1; wasDesc = false; }
       if (wasDesc) { gfx->fillRect(5, 21, 118, 100, BG); lastStart = -1; cachedCursor = -1; }
-      if (start != lastStart) { gfx->fillRect(5, 21, 118, 100, BG); for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i); lastStart = start; cachedCursor = rfCur; }
-      else if (rfCur != cachedCursor) { if (cachedCursor >= start && cachedCursor < start + vis) drawRow(cachedCursor); drawRow(rfCur); cachedCursor = rfCur; }
+      if (start != lastStart) { gfx->fillRect(5, 21, 118, 100, BG); for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i); lastStart = start; cachedCursor = rfCatIdx; }
+      else if (rfCatIdx != cachedCursor) { if (cachedCursor >= start && cachedCursor < start + vis) drawRow(cachedCursor); drawRow(rfCatIdx); cachedCursor = rfCatIdx; }
       drawScrollbar(total, vis, start); cachedMode = mode; uiDirty = false; return;
     }
     rfDescActive = true; frame(RF[rfCur]); wrapText(30, 6, BRIGHT, RF_DESC[rfCur % countOf(RF_DESC)]); centre(112, 1, MID, "L/R:MOVE CLK:RUN"); cachedMode = mode; uiDirty = false; return;
@@ -1491,20 +1535,12 @@ static void render(uint32_t now) {
     else if (mode == M_METRO) { snprintf(b, sizeof(b), "%d", metroBpm); centre(36, 3, BRIGHT, b); centre(74, 1, MID, "BPM"); centre(96, 1, MID, metroRun ? "CLK: STOP" : "CLK: START"); }
     else if (mode == M_MORSE) { static const char *MORSE[] = {".-","-...","-.-.","-..",".","..-.","--.","....","..",".---","-.-",".-..","--","-.","---",".--.","--.-",".-.","...","-","..-","...-",".--","-..-","-.--","--.."}; if (morseQuiz) { centre(34, 2, AMBER, "?"); centre(62, 2, BRIGHT, String((char)('A' + morseGuess))); centre(100, 1, MID, "L/R:GUESS CLK:CHECK"); } else { centre(30, 3, BRIGHT, String((char)('A' + morseLetter))); centre(68, 2, AMBER, MORSE[morseLetter]); centre(100, 1, MID, "L/R:LTR CLK:BUZZ"); } }
     else if (mode == M_MOON) { double age = fmod((time(nullptr) - 947182440) / 86400.0, 29.53058867); if (age < 0) age += 29.53058867; int illum = (int)((1 - cos(2 * PI * age / 29.53058867)) / 2 * 100); const char *phase = age < 1.8 ? "NEW" : age < 5.5 ? "WAX CRES" : age < 9.2 ? "FIRST QTR" : age < 12.9 ? "WAX GIB" : age < 16.6 ? "FULL" : age < 20.3 ? "WAN GIB" : age < 24 ? "LAST QTR" : "WAN CRES"; centre(28, 1, AMBER, phase); snprintf(b, sizeof(b), "ILLUM %d%% AGE %.1fD", illum, age); centre(46, 1, BRIGHT, b); time_t tt = time(nullptr); struct tm *lt = localtime(&tt); int doy = lt->tm_yday + 1; double decl = -23.44 * cos(2 * PI * (doy + 10) / 365.0) * PI / 180; double lat = 53.70 * PI / 180; double cosH = constrain(-tan(lat) * tan(decl), -1.0, 1.0); double H = acos(cosH) * 180 / PI / 15.0; double noon = 12.0 + 2.30 / 15.0 + (lt->tm_isdst ? 1 : 0); double rise = noon - H, set = noon + H; snprintf(b, sizeof(b), "RISE %02d:%02d", (int)rise, (int)((rise - (int)rise) * 60)); centre(70, 1, BRIGHT, b); snprintf(b, sizeof(b), "SET  %02d:%02d", (int)set, (int)((set - (int)set) * 60)); centre(88, 1, MID, b); }
-    else if (mode == M_NAV) {
-      centre(30, 1, AMBER, navDist.length() ? navDist.substring(0, 20) : (bleConn ? String("NAV ACTIVE") : String("NO NAV")));
-      wrapText(46, 4, BRIGHT, navInstr.length() ? navInstr : String("WAIT PHONE NAV"));
-      if (navEta.length()) centre(104, 1, MID, navEta.substring(0, 20));
-    }
+    else if (mode == M_NAV) { centre(30, 1, AMBER, navDist.length() ? navDist.substring(0, 20) : (bleConn ? String("NAV ACTIVE") : String("NO NAV"))); wrapText(46, 4, BRIGHT, navInstr.length() ? navInstr : String("WAIT PHONE NAV")); if (navEta.length()) centre(104, 1, MID, navEta.substring(0, 20)); }
     else if (mode == M_LEDTEST) {
       int step = (now / 900) % 6;
-      setLeds(step == 0 ? 1 : 0, false);
-      setRgb(step == 1, step == 2, step == 3);
-      probeTopLedsDigital(step, true);
+      setLeds(step == 0 ? 1 : 0, false); setRgb(step == 1, step == 2, step == 3); probeTopLedsDigital(step, true);
       static const char *LBL[] = {"IO6 METER","IO1 RGB_R","IO4 RGB_G","ALL PWM","IO45 PROBE","IO33 PROBE"};
-      centre(48, 2, AMBER, LBL[step]);
-      centre(78, 1, BRIGHT, String("BRI: ") + LED_BRIGHT_L[ledBright]);
-      centre(98, 1, MID, "CLK:BRI BACK:EXIT");
+      centre(48, 2, AMBER, LBL[step]); centre(78, 1, BRIGHT, String("BRI: ") + LED_BRIGHT_L[ledBright]); centre(98, 1, MID, "CLK:BRI BACK:EXIT");
     }
     else if (mode == M_UNIT) { static const struct { const char *from, *to; float f, add; } U[] = {{"KM","MI",0.6214f,0},{"MI","KM",1.6093f,0},{"M","FT",3.2808f,0},{"CM","IN",0.3937f,0},{"KG","LB",2.2046f,0},{"LB","KG",0.4536f,0},{"G","OZ",0.03527f,0},{"C","F",1.8f,32},{"F","C",0.5556f,-17.7778f},{"L","GAL",0.21997f,0},{"MPH","KMH",1.6093f,0},{"MB","GB",0.0009766f,0}}; snprintf(b, sizeof(b), "%d %s", unitVal, U[unitIdx].from); centre(36, 2, BRIGHT, b); float out = U[unitIdx].from[0] == 'F' ? (unitVal - 32) * 0.5556f : unitVal * U[unitIdx].f + U[unitIdx].add; snprintf(b, sizeof(b), "= %.3g %s", out, U[unitIdx].to); centre(66, 2, AMBER, b); centre(102, 1, MID, "L/R:VAL CLK:UNIT"); }
     else if (mode == M_RESIST) { static const char *COLS[] = {"BLACK","BROWN","RED","ORANGE","YELLOW","GREEN","BLUE","VIOLET","GREY","WHITE"}; static const uint16_t RGB565[] = {0x0000,0xA145,0xF800,0xFD20,0xFFE0,0x07E0,0x001F,0x801F,0x8410,0xFFFF}; gfx->drawRect(14, 44, 100, 26, MID); gfx->drawLine(2, 57, 14, 57, MID); gfx->drawLine(114, 57, 126, 57, MID); for (int i = 0; i < 4; i++) { int x = 26 + i * 20, ci = i < 3 ? resistBand[i] : 1; gfx->fillRect(x, 45, 10, 24, RGB565[ci]); if (i == resistSel) gfx->drawRect(x - 2, 42, 14, 30, AMBER); } double ohms = (resistBand[0] * 10 + resistBand[1]) * pow(10.0, resistBand[2]); if (ohms >= 1000000) snprintf(b, sizeof(b), "%.3g Mohm", ohms / 1000000); else if (ohms >= 1000) snprintf(b, sizeof(b), "%.3g kohm", ohms / 1000); else snprintf(b, sizeof(b), "%.3g ohm", ohms); centre(80, 2, AMBER, b); centre(102, 1, MID, String("B") + (resistSel + 1) + ": " + COLS[resistBand[resistSel < 3 ? resistSel : 0]]); }
@@ -1515,12 +1551,9 @@ static void render(uint32_t now) {
   if (mode == M_SYS) {
     char b[36], calLine[32], chgLine[24]; frame("SYS INFO");
     batDiag.charging = (digitalRead(CHRG_IN) == LOW);
-    formatDiagLine(batDiag, calLine, sizeof(calLine));
-    formatChargeTime(chgLine, sizeof(chgLine));
+    formatDiagLine(batDiag, calLine, sizeof(calLine)); formatChargeTime(chgLine, sizeof(chgLine));
     snprintf(b, sizeof(b), "BAT: %d%% %.2fV", battPct(vbat), vbat); centre(25, 1, AMBER, b);
-    centre(41, 1, MID, calLine);
-    centre(57, 1, BRIGHT, "FW:  DIONOS");
-    centre(73, 1, AMBER, chgLine);
+    centre(41, 1, MID, calLine); centre(57, 1, BRIGHT, "FW:  DIONOS"); centre(73, 1, AMBER, chgLine);
     snprintf(b, sizeof(b), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024)); centre(89, 1, BRIGHT, b);
     centre(105, 1, BRIGHT, String("RX:  ") + rxPackets + (bleConn ? " BLE" : " ---"));
     cachedMode = mode; uiDirty = false; return;
@@ -1567,17 +1600,12 @@ void setup() {
   pinMode(POWEROFF, OUTPUT); digitalWrite(POWEROFF, LOW);
   pinMode(CHRG_IN, INPUT_PULLUP); pinMode(USB_DETECT, INPUT_PULLDOWN);
   Serial.begin(115200); analogReadResolution(12); analogSetPinAttenuation(BAT_ADC, ADC_11db);
-  loadPrefs(); applyTz(); Wire.begin(I2C_SDA, I2C_SCL); readRtc();
-  calibrateBatteryAdc();
+  loadPrefs(); applyTz(); Wire.begin(I2C_SDA, I2C_SCL); readRtc(); calibrateBatteryAdc();
   pinMode(TFT_RST, OUTPUT); digitalWrite(TFT_RST, LOW); delay(120); digitalWrite(TFT_RST, HIGH); delay(240);
   bus->begin(8000000); canvas->begin(8000000);
   bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(10);
   tft->displayOn(); tft->invertDisplay(true); gfxReady = true; ledsDetachOff();
-  if (bootReason != ESP_RST_BROWNOUT && bootReason != ESP_RST_PANIC) {
-    playBootIntro();
-  } else {
-    backlight(true);
-  }
+  if (bootReason != ESP_RST_BROWNOUT && bootReason != ESP_RST_PANIC) playBootIntro(); else backlight(true);
   setupBle();
   if (autoNtp && savedSsid.length() && digitalRead(CHRG_IN) == LOW) syncNtp(false);
   lastActivity = timerLast = swLast = pomoLast = modeEnterAt = millis(); uiDirty = true; cachedMode = (Mode)-1; render(millis()); flushGfx();
@@ -1595,20 +1623,14 @@ void loop() {
   updateClocks(now); ledUpdate(now);
   if (metroRun && mode == M_METRO && (int32_t)(now - metroNext) >= 0) { pulseVibro(35); metroNext = now + 60000 / metroBpm; }
 
-  // Hold BTN_BACK for 1800ms to power off
   bool backHeld = digitalRead(BTN_BACK) == HIGH;
   if (backHeld) {
     if (!backHoldStart) backHoldStart = now;
     else if (!backHoldTriggered && (now - backHoldStart >= 1800UL)) {
       backHoldTriggered = true;
-      frame("POWER OFF"); centre(56, 1, WARN, "SHUTTING DOWN..."); flushGfx();
-      pulseVibro(90);
-      shutdownSystemNow();
+      frame("POWER OFF"); centre(56, 1, WARN, "SHUTTING DOWN..."); flushGfx(); pulseVibro(90); shutdownSystemNow();
     }
-  } else {
-    backHoldStart = 0;
-    backHoldTriggered = false;
-  }
+  } else { backHoldStart = 0; backHoldTriggered = false; }
 
   uint32_t activeTimeout = AUTO_OFF[autoOffIdx];
   if (isAppOrRfMode(mode)) { uint32_t appFloor = APP_SLEEP_MS[appSleepIdx]; if (appFloor == 0) activeTimeout = 0; else if (activeTimeout == 0 || appFloor > activeTimeout) activeTimeout = appFloor; }
@@ -1623,10 +1645,12 @@ void loop() {
     switch (mode) {
       case M_MENU: menuCur = wrap(menuCur + step, countOf(MENU)); break;
       case M_CLOCKS: clockCur = wrap(clockCur + step, countOf(CLOCKS)); break;
-      case M_RF_MENU: rfCur = wrap(rfCur + step, countOf(RF)); break;
+      case M_RF_CAT: rfCatCur = wrap(rfCatCur + step, 4); break;
+      case M_RF_MENU: rfCatIdx = wrap(rfCatIdx + step, RF_CAT_COUNTS[rfCatCur]); break;
+      case M_APP_CAT: appCatCur = wrap(appCatCur + step, 4); break;
+      case M_APPS: appCatIdx = wrap(appCatIdx + step, APP_CAT_COUNTS[appCatCur]); break;
       case M_OPTIONS: optCur = wrap(optCur + step, 13); break;
       case M_REPLY: replyCur = wrap(replyCur + step, countOf(REPLIES)); break;
-      case M_APPS: appCur = wrap(appCur + step, countOf(APPS)); break;
       case M_CALC: calcCur = wrap(calcCur - step, (int)strlen(CALC_KEYS)); break;
       case M_SUBNET: if (subnetStep < 4) subnetOct[subnetStep] = constrain(subnetOct[subnetStep] - step * (rep ? 10 : 1), 0, 255); else subnetCidr = constrain(subnetCidr - step, 0, 32); break;
       case M_HEX: hexVal = constrain(hexVal - step * (rep ? 16 : 1), 0, 65535); break;
@@ -1654,7 +1678,9 @@ void loop() {
       pulseVibro(30);
       switch (mode) {
         case M_WATCH: mode = M_MENU; break;
-        case M_MENU: { static const Mode dest[] = {M_CLOCKS,M_PHONE,M_APPS,M_TIME,M_SYS,M_RF_MENU,M_ALERTS,M_WATCH,M_OPTIONS}; if (menuCur == 7) sendGb("{\"t\":\"findPhone\",\"n\":true}"); mode = dest[menuCur]; if (mode == M_RF_MENU) { rfHoverSince = now; rfHoverCur = rfCur; rfDescScroll = -1; rfDescActive = false; } if (mode == M_APPS) { appHoverSince = now; appHoverCur = appCur; appDescActive = false; } break; }
+        case M_MENU: { static const Mode dest[] = {M_CLOCKS,M_PHONE,M_APP_CAT,M_TIME,M_SYS,M_RF_CAT,M_ALERTS,M_WATCH,M_OPTIONS}; if (menuCur == 7) sendGb("{\"t\":\"findPhone\",\"n\":true}"); mode = dest[menuCur]; break; }
+        case M_APP_CAT: appCatIdx = 0; appHoverCur = -1; appDescActive = false; mode = M_APPS; break;
+        case M_RF_CAT: rfCatIdx = 0; rfHoverCur = -1; rfDescActive = false; mode = M_RF_MENU; break;
         case M_CLOCKS: mode = clockCur == 0 ? M_TIMER : clockCur == 1 ? M_STOPWATCH : M_ALARM; break;
         case M_TIMER: if (!timerRemain) timerRemain = (uint32_t)timerSetMin * 60000UL; timerRun = !timerRun; timerLast = now; break;
         case M_STOPWATCH: if (!swRun) { swRun = true; swLast = now; } else { swLap = swElapsed; swRun = false; } break;
@@ -1662,17 +1688,14 @@ void loop() {
         case M_TIME: if (savedSsid.length()) syncNtp(true); else startWifiPick(); break;
         case M_WIFI_PICK: if (!scans.empty()) { selectedSsid = scans[wifiCur].full; enteredPass = ""; passCur = 0; mode = M_WIFI_PASS; } break;
         case M_WIFI_PASS: if (passCur == PASS_DEL) { if (enteredPass.length()) enteredPass.remove(enteredPass.length() - 1); } else if (passCur == PASS_OK) { rememberWifi(selectedSsid, enteredPass); syncNtp(true); mode = M_TIME; } else enteredPass += PASS_CHARS[passCur]; break;
-        case M_RF_MENU:
-          rfHoverCur = -1; rfDetailActive = false; mode = M_RF_RUN;
-          if (rfCur == 0) runWifiScan(); else if (rfCur == 1 || rfCur == 22) runBleScan(); else if (rfCur == 2) { if (scans.empty()) runBleScan(); } else if (rfCur == 3) runChannelScan(); else if (rfCur == 4) runGatewayPorts(); else if (rfCur == 5) runTrackerScan(); else if (rfCur == 6) runDeauthWatch(); else if (rfCur == 7) runWardrive(); else if (rfCur == 8) runHandshake(); else if (rfCur == 9) runGattPick(); else if (rfCur == 10 || rfCur == 26) runRogueAp(); else if (rfCur == 11) runArpWatch(); else if (rfCur == 12) runBanners(); else if (rfCur == 13) runProbeSniff(); else if (rfCur == 14) runBeacon(); else if (rfCur == 15) runPing(); else if (rfCur == 16) runDnsPick(); else if (rfCur == 17) runFinderPick(); else if (rfCur == 18) runMdns(); else if (rfCur == 19) runIbeacon(); else if (rfCur == 20) runChanBusy(); else if (rfCur == 21) runCaptive(); else if (rfCur == 23) runLanHosts(); else if (rfCur == 24) runWolDiscover(); else if (rfCur == 25) runApAudit(); else if (rfCur == 27) runWiFiClone();
-          break;
+        case M_RF_MENU: runRfToolById(RF_CAT_ITEMS[rfCatCur][rfCatIdx]); break;
         case M_RF_RUN:
           if (rfCur == 0 && !scans.empty()) { rfDetailActive = !rfDetailActive; cachedMode = (Mode)-1; }
           else if (rfCur == 2) { runBleScan(); }
           else if (rfCur == 24) sendWakeOnLanTarget();
           else if (rfCur == 27) { if (wifiCloneActive) stopWiFiClone(); else startWiFiClone(); }
           break;
-        case M_APPS: { static const Mode adest[] = {M_CALC,M_SUBNET,M_HEX,M_FLASH,M_QR,M_POMO,M_AGENDA,M_CAMERA,M_BATGRAPH,M_TOTP,M_PASSGEN,M_DICE,M_METRO,M_MORSE,M_MOON,M_NAV,M_LEDTEST,M_UNIT,M_RESIST,M_SIMON,M_BREATH}; if (appCur == 3) ledcWrite(TFT_BL, 0); if (appCur == 16) ledsPwmInit(); if (appCur == 20) breathStart = 0; if (appCur == 19) { simonPhase = 0; simonLit = -1; } appHoverCur = -1; mode = adest[appCur]; break; }
+        case M_APPS: openAppById(APP_CAT_ITEMS[appCatCur][appCatIdx]); break;
         case M_LEDTEST: ledBright = wrap(ledBright + 1, 3); savePrefs(); break;
         case M_CAMERA: sendGb("{\"t\":\"camera\",\"n\":\"shutter\"}"); sendGb("{\"t\":\"cam\",\"action\":\"photo\"}"); sendGb("cam"); camFlashUntil = now + 220; pulseVibro(45); break;
         case M_CALC: { char k = CALC_KEYS[calcCur]; if (k == 'C') { calcExpr = ""; calcResult = ""; } else if (k == '<') { if (calcExpr.length()) calcExpr.remove(calcExpr.length() - 1); } else if (k == '=') { double r = calcEval(calcExpr); char rb[24]; snprintf(rb, sizeof(rb), "%g", r); calcResult = rb; calcExpr = rb; } else calcExpr += k; break; }
@@ -1704,14 +1727,15 @@ void loop() {
       pulseVibro(20);
       if (mode == M_RF_RUN && rfDetailActive) { rfDetailActive = false; cachedMode = (Mode)-1; }
       else if (mode == M_TIMER || mode == M_STOPWATCH || mode == M_ALARM) mode = M_CLOCKS;
-      else if (mode == M_CLOCKS || mode == M_OPTIONS) mode = M_MENU;
+      else if (mode == M_CLOCKS || mode == M_OPTIONS || mode == M_APP_CAT || mode == M_RF_CAT) mode = M_MENU;
       else if (mode == M_WIFI_PASS) mode = M_WIFI_PICK;
       else if (mode == M_WIFI_PICK || mode == M_WIFI_SAVED) mode = M_OPTIONS;
       else if (mode == M_REPLY) mode = M_ALERTS;
-      else if (mode == M_FLASH) { backlight(true); mode = M_APPS; }
+      else if (mode == M_FLASH) { backlight(true); mode = M_APPS; appHoverSince = now; appHoverCur = appCur; appDescActive = false; }
       else if (mode == M_CALC || mode == M_SUBNET || mode == M_HEX || mode == M_QR || mode == M_POMO || mode == M_AGENDA || mode == M_CAMERA || mode == M_BATGRAPH || mode == M_TOTP || mode == M_PASSGEN || mode == M_DICE || mode == M_METRO || mode == M_MORSE || mode == M_MOON || mode == M_NAV || mode == M_LEDTEST || mode == M_UNIT || mode == M_RESIST || mode == M_SIMON || mode == M_BREATH) { metroRun = false; probeTopLedsDigital(0, false); allLedsOff(); morseQuiz = false; mode = M_APPS; appHoverSince = now; appHoverCur = appCur; appDescActive = false; }
-      else if (mode == M_APPS) mode = M_MENU;
+      else if (mode == M_APPS) mode = M_APP_CAT;
       else if (mode == M_RF_RUN) { if (wifiCloneActive) stopWiFiClone(); mode = M_RF_MENU; rfHoverSince = now; rfHoverCur = rfCur; rfDescScroll = -1; rfDescActive = false; setLeds(0); }
+      else if (mode == M_RF_MENU) mode = M_RF_CAT;
       else mode = mode != M_WATCH ? M_WATCH : M_MENU;
       uiDirty = true;
     }
