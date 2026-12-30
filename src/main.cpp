@@ -1,4 +1,4 @@
-// DIONOS - Orion Watch CFW v5.0.6
+// DIONOS - Orion Watch CFW v5.0.7
 // Keeps LEDC PWM strictly on {6, 1, 4} (GPIO34 removed; GPIO4 blue enabled).
 // Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
 // Prevents M_LEDTEST from triggering false M_CHARGE wake and fixes charge-screen re-wake.
@@ -35,7 +35,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "5.0.6"
+#define FW_VERSION "5.0.7"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
