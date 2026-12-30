@@ -17,6 +17,7 @@ jobs:
       contains(github.event.comment.body, '@gemini-cli') ||
       contains(github.event.issue.body, '@gemini-cli')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -33,4 +34,6 @@ jobs:
             You are maintaining the Orion Watch ESP32-S3 firmware (DIONOS) in this repository.
             User request:
             ${{ github.event.comment.body || github.event.issue.body }}
-            Make the requested edits to src/main.cpp or workflow files, commit them, or open a pull request.
+            Keep changes minimal and focused only on the files needed for this request.
+            Do not run interactive commands or broad repo-wide scans.
+            Apply the edit directly, commit your changes, or open a pull request, then post a brief summary comment.
