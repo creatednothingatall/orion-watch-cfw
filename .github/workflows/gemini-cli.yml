@@ -25,17 +25,19 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Run Gemini CLI
-        uses: google-github-actions/run-gemini-cli@v0
-        env:
-          GEMINI_CLI_TRUST_WORKSPACE: "true"
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
-          prompt: |
-            You are maintaining the Orion Watch ESP32-S3 firmware (DIONOS) in this repository.
-            User request:
-            ${{ github.event.comment.body || github.event.issue.body }}
-            Edit the files directly on disk to fulfill the request. Do not run interactive commands or broad repo-wide scans.
+          node-version: "22"
+
+      - name: Run Gemini CLI (bounded)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
+        run: |
+          npm i -g @google/gemini-cli@latest
+          REQUEST="${{ github.event.comment.body || github.event.issue.body }}"
+          timeout 180 gemini -p "Edit only the requested files for: ${REQUEST}. Keep changes minimal and do not run repo-wide scans." --yolo || true
 
       - name: Commit and push changes
         run: |
@@ -46,5 +48,5 @@ jobs:
             git commit -m "Apply @gemini-cli update for issue #${{ github.event.issue.number }}"
             git push
           else
-            echo "No file changes were made by Gemini CLI."
+            echo "No file changes were made."
           fi
