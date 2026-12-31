@@ -1,8 +1,8 @@
-// DIONOS - Orion Watch CFW v5.0.8
+// DIONOS - Orion Watch CFW v5.0.9
 // Keeps LEDC PWM strictly on {6, 1, 4} (GPIO34 removed; GPIO4 blue enabled).
 // Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
 // Prevents M_LEDTEST / M_NAV from being hijacked by M_CHARGE re-wake.
-// Adds 1800ms hold-BTN_BACK hardware/deep-sleep shutdown + brownout/reset guard.
+// Adds 1800ms hold-BTN_BACK hardware/deep-sleep shutdown + brownout/reset guard + post-boot release check.
 // Raises battCal fallback to 4.85f (clamp 3.50f..5.20f) for low-reading packs.
 // Auto-scans BLE on RSSI RADAR entry + CLK rescan; expands BLE/GB nav parsing.
 // Categorised RF TOOLS and APPS submenus.
@@ -34,7 +34,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "5.0.8"
+#define FW_VERSION "5.0.9"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
