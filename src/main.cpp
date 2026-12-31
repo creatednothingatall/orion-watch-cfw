@@ -1,4 +1,4 @@
-// DIONOS - Orion Watch CFW v5.0.9
+// DIONOS - Orion Watch CFW v5.1.0
 // Keeps LEDC PWM strictly on {6, 1, 4} (GPIO34 removed; GPIO4 blue enabled).
 // Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
 // Prevents M_LEDTEST / M_NAV from being hijacked by M_CHARGE re-wake.
@@ -34,7 +34,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "5.0.9"
+#define FW_VERSION "5.1.0"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -85,6 +85,7 @@ static uint32_t wifiBlueUntil = 0, ledPreviewUntil = 0, camFlashUntil = 0, charg
 static uint32_t backHoldStart = 0;
 static bool backHoldTriggered = false;
 static bool backReleasedSinceBoot = false;
+static bool deferredBootInitDone = false;
 static esp_reset_reason_t bootReason = ESP_RST_UNKNOWN;
 static float animPhase = 0.0f;
 
@@ -1600,20 +1601,25 @@ void setup() {
   pinMode(POWEROFF, OUTPUT); digitalWrite(POWEROFF, LOW);
   pinMode(CHRG_IN, INPUT_PULLUP); pinMode(USB_DETECT, INPUT_PULLDOWN);
   Serial.begin(115200); analogReadResolution(12); analogSetPinAttenuation(BAT_ADC, ADC_11db);
-  loadPrefs(); applyTz(); Wire.begin(I2C_SDA, I2C_SCL); readRtc(); calibrateBatteryAdc();
+  loadPrefs(); applyTz(); Wire.begin(I2C_SDA, I2C_SCL); readRtc();
   pinMode(TFT_RST, OUTPUT); digitalWrite(TFT_RST, LOW); delay(120); digitalWrite(TFT_RST, HIGH); delay(240);
   bus->begin(8000000); canvas->begin(8000000);
   bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(10);
   tft->displayOn(); tft->invertDisplay(true); gfxReady = true; ledsDetachOff();
   if (bootReason != ESP_RST_BROWNOUT && bootReason != ESP_RST_PANIC) playBootIntro(); else backlight(true);
-  setupBle();
-  if (autoNtp && savedSsid.length() && digitalRead(CHRG_IN) == LOW) syncNtp(false);
   backReleasedSinceBoot = (digitalRead(BTN_BACK) == LOW);
   lastActivity = timerLast = swLast = pomoLast = modeEnterAt = millis(); uiDirty = true; cachedMode = (Mode)-1; render(millis()); flushGfx();
 }
 
 void loop() {
   uint32_t now = millis();
+  if (!deferredBootInitDone && (now - modeEnterAt >= 1200UL)) {
+    deferredBootInitDone = true;
+    calibrateBatteryAdc();
+    setupBle();
+    if (autoNtp && savedSsid.length() && digitalRead(CHRG_IN) == LOW) syncNtp(false);
+    uiDirty = true;
+  }
   updateChargeTimer(now, battVolts());
   if (bleJustConnected) {
     bleJustConnected = false; float v = battVolts(); char st[72];
