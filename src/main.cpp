@@ -3,7 +3,7 @@
 // Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
 // Prevents M_LEDTEST / M_NAV from being hijacked by M_CHARGE re-wake.
 // Adds 1800ms hold-BTN_BACK hardware/deep-sleep shutdown + brownout/reset guard + post-boot release check.
-// Holds POWEROFF (IO21) LOW in normal operation; restores TFT_BL on unplug + shows raw BAT_ADC mV.
+// Leaves POWEROFF untouched in setup() to match v5.0.5 power-rail behavior; restores battCal 4.30f (3.50f..5.00f).
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <NimBLEDevice.h>
@@ -239,7 +239,7 @@ static int lastScroll = -1;
 static int rxBytes = 0, rxChunks = 0;
 static float cachedVolts = -1;
 static BatteryDiag batDiag{};
-static float battCal = 4.85f;
+static float battCal = 4.30f;
 
 static bool chargeActive = false;
 static bool chargeHitNearFull = false;
@@ -335,7 +335,7 @@ static float calibrateBatteryAdc() {
   batDiag.refPinV = refPinV;
   if (refPinV > 0.35f && refPinV < 1.20f) {
     float newCal = 2.50f / refPinV;
-    if (newCal >= 3.50f && newCal <= 5.20f) {
+    if (newCal >= 3.50f && newCal <= 5.00f) {
       battCal = newCal;
       batDiag.battCal = battCal;
       batDiag.valid = true;
@@ -669,9 +669,6 @@ static void updateChargeTimer(uint32_t now, float vbat) {
     backlight(true);
     if (mode == M_CHARGE) mode = M_WATCH;
     cachedMode = (Mode)-1; uiDirty = true;
-  }
-  if (mode == M_CHARGE && !screenSleeping && chargeScreenUntil != 0 && (int32_t)(now - chargeScreenUntil) >= 0) {
-    chargeScreenUntil = 0; backlight(false);
   }
 }
 static void formatChargeTime(char *out, size_t len) {
@@ -1588,7 +1585,6 @@ void setup() {
   pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, LOW);
   for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) pinMode(p, INPUT_PULLDOWN);
   pinMode(CALIB_EN, OUTPUT); digitalWrite(CALIB_EN, LOW);
-  pinMode(POWEROFF, OUTPUT); digitalWrite(POWEROFF, LOW);
   pinMode(CHRG_IN, INPUT_PULLUP); pinMode(USB_DETECT, INPUT_PULLDOWN);
   Serial.begin(115200); analogReadResolution(12); analogSetPinAttenuation(BAT_ADC, ADC_11db);
   loadPrefs(); applyTz(); Wire.begin(I2C_SDA, I2C_SCL); readRtc();
