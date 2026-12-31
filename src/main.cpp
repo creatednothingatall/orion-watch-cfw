@@ -84,6 +84,7 @@ static uint32_t lastActivity = 0, lastTick = 0, vibroOffAt = 0, modeEnterAt = 0;
 static uint32_t wifiBlueUntil = 0, ledPreviewUntil = 0, camFlashUntil = 0, chargeScreenUntil = 0;
 static uint32_t backHoldStart = 0;
 static bool backHoldTriggered = false;
+static bool backReleasedSinceBoot = false;
 static esp_reset_reason_t bootReason = ESP_RST_UNKNOWN;
 static float animPhase = 0.0f;
 
@@ -560,7 +561,7 @@ static void playBootIntro() {
   static const int NUM_SEGS = sizeof(STROKES) / sizeof(STROKES[0]);
   const uint32_t traceMs = 1800, holdMs = 800, totalMs = traceMs + holdMs;
   const int emitterX = 64, emitterY = 122;
-  uint32_t t0 = millis(); bool buzzed = false;
+  uint32_t t0 = millis();
   char verLine[32]; snprintf(verLine, sizeof(verLine), "ORION WATCH v%s", FW_VERSION);
   while (millis() - t0 < totalMs) {
     uint32_t el = millis() - t0;
@@ -592,7 +593,6 @@ static void playBootIntro() {
         gfx->drawLine(STROKES[i].x0, STROKES[i].y0, STROKES[i].x1, STROKES[i].y1, mainCol);
       }
       if (he > 200) { gfx->drawFastHLine(16, 84, 96, MID); centre(92, 1, AMBER, verLine); }
-      if (!buzzed) { pulseVibro(45); buzzed = true; }
     }
     flushGfx(); delay(35);
   }
@@ -1608,6 +1608,7 @@ void setup() {
   if (bootReason != ESP_RST_BROWNOUT && bootReason != ESP_RST_PANIC) playBootIntro(); else backlight(true);
   setupBle();
   if (autoNtp && savedSsid.length() && digitalRead(CHRG_IN) == LOW) syncNtp(false);
+  backReleasedSinceBoot = (digitalRead(BTN_BACK) == LOW);
   lastActivity = timerLast = swLast = pomoLast = modeEnterAt = millis(); uiDirty = true; cachedMode = (Mode)-1; render(millis()); flushGfx();
 }
 
@@ -1624,7 +1625,8 @@ void loop() {
   if (metroRun && mode == M_METRO && (int32_t)(now - metroNext) >= 0) { pulseVibro(35); metroNext = now + 60000 / metroBpm; }
 
   bool backHeld = digitalRead(BTN_BACK) == HIGH;
-  if (backHeld) {
+  if (!backHeld) backReleasedSinceBoot = true;
+  if (backHeld && backReleasedSinceBoot && now > 2500UL) {
     if (!backHoldStart) backHoldStart = now;
     else if (!backHoldTriggered && (now - backHoldStart >= 1800UL)) {
       backHoldTriggered = true;
