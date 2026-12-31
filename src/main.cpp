@@ -6,6 +6,7 @@
 // - Classic PIP-GREEN + Pip-Boy orange palette restored.
 // - RSSI Radar displays live detected device name/MAC, RSSI dBm, and proximity band.
 // - Wired RF SUMMARY, GATT EXPLORE, DNS LOOKUP, and BLE FINDER actions.
+// - NimBLE-Arduino 2.6.1 compatible + forward declarations for clean PlatformIO build.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <NimBLEDevice.h>
@@ -230,6 +231,15 @@ static uint32_t ringEndAt = 0, nextRingAt = 0;
 
 struct Scan { String label, full; int rssi = 0, channel = 0; String bssid; int enc = 0; };
 static std::vector<Scan> scans;
+
+// Forward declarations for clean compilation
+static bool joinWifi();
+static void radioOff();
+static bool writeRtc(time_t epoch);
+static void formatChargeTime(char *out, size_t len);
+static void runWifiScan();
+static void sortScans();
+
 static int lastWifi = 0, lastBle = 0, chanCount[14] = {0};
 static String gatewayStr;
 static float radarAngle = 0;
@@ -596,39 +606,34 @@ static void drawList(const char *title, const char *const *items, int n, int cur
   (void)y0; (void)step; cachedMode = mode; uiDirty = false;
 }
 
-// ---- Double-line growing square perimeter 60s timer ----
 static void drawSquarePerimeter60(struct tm *t, uint32_t now) {
   int sec = (t && t->tm_year >= 70) ? t->tm_sec : (int)((now / 1000) % 60);
-  // Base tracks (double futuristic frame)
   gfx->drawRoundRect(2, 2, 124, 124, 5, DIM);
   gfx->drawRoundRect(5, 5, 118, 118, 3, CARD_BG);
-
-  // Perimeter length of 124x124 square = 496px; grow proportionally to sec/60
-  int totalLen = 496;
-  int prog = (sec * totalLen) / 60;
-  auto drawSeg = [&](int dist) {
-    int d = dist;
-    int s1 = min(d, 124); // Top: left -> right
-    if (s1 > 0) { gfx->drawFastHLine(2, 2, s1, RING_COL); gfx->drawFastHLine(5, 5, max(0, s1 - 6), RING_COL); }
-    d -= 124; if (d <= 0) return;
-    int s2 = min(d, 124); // Right: top -> bottom
-    if (s2 > 0) { gfx->drawFastVLine(125, 2, s2, RING_COL); gfx->drawFastVLine(122, 5, max(0, s2 - 6), RING_COL); }
-    d -= 124; if (d <= 0) return;
-    int s3 = min(d, 124); // Bottom: right -> left
-    if (s3 > 0) { gfx->drawFastHLine(126 - s3, 125, s3, RING_COL); gfx->drawFastHLine(max(5, 123 - s3), 122, max(0, s3 - 6), RING_COL); }
-    d -= 124; if (d <= 0) return;
-    int s4 = min(d, 124); // Left: bottom -> top
-    if (s4 > 0) { gfx->drawFastVLine(2, 126 - s4, s4, RING_COL); gfx->drawFastVLine(5, max(5, 123 - s4), max(0, s4 - 6), RING_COL); }
-  };
-  drawSeg(prog);
+  int prog = (sec * 496) / 60;
+  int d = prog;
+  int s1 = min(d, 124);
+  if (s1 > 0) { gfx->drawFastHLine(2, 2, s1, RING_COL); gfx->drawFastHLine(5, 5, max(0, s1 - 6), RING_COL); }
+  d -= 124; if (d <= 0) return;
+  int s2 = min(d, 124);
+  if (s2 > 0) { gfx->drawFastVLine(125, 2, s2, RING_COL); gfx->drawFastVLine(122, 5, max(0, s2 - 6), RING_COL); }
+  d -= 124; if (d <= 0) return;
+  int s3 = min(d, 124);
+  if (s3 > 0) { gfx->drawFastHLine(126 - s3, 125, s3, RING_COL); gfx->drawFastHLine(max(5, 123 - s3), 122, max(0, s3 - 6), RING_COL); }
+  d -= 124; if (d <= 0) return;
+  int s4 = min(d, 124);
+  if (s4 > 0) { gfx->drawFastVLine(2, 126 - s4, s4, RING_COL); gfx->drawFastVLine(5, max(5, 123 - s4), max(0, s4 - 6), RING_COL); }
 }
 
 static void statIcons(uint32_t now) {
   struct Ico { int kind; uint16_t col; }; Ico list[7]; int n = 0;
   if (bleGlowActive(now)) list[n++] = {0, BLUE_GLOW}; else if (bleInit) list[n++] = {0, MID};
   if (wifiGlowActive(now)) list[n++] = {1, BLUE_GLOW}; else if (wifiCount) list[n++] = {1, DIM};
-  if (alarmOn) list[n++] = {2, AMBER}; if (timerRun) list[n++] = {3, CYAN}; if (vibOn) list[n++] = {4, AMBER};
-  if (digitalRead(CHRG_IN) == LOW) list[n++] = {5, RING_COL}; if (musPlaying) list[n++] = {6, CYAN};
+  if (alarmOn) { list[n++] = {2, AMBER}; }
+  if (timerRun) { list[n++] = {3, CYAN}; }
+  if (vibOn) { list[n++] = {4, AMBER}; }
+  if (digitalRead(CHRG_IN) == LOW) { list[n++] = {5, RING_COL}; }
+  if (musPlaying) { list[n++] = {6, CYAN}; }
 
   gfx->fillRect(10, 10, 108, 12, BG);
   int x0 = 64 - ((n - 1) * 13) / 2;
@@ -713,7 +718,6 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
   cachedMode = M_WATCH; cachedVolts = vbat; uiDirty = false;
 }
 
-// ---- RSSI Radar with live detected device readout ----
 static void drawRadar() {
   const int cx = 36, cy = 62, R = 28;
   gfx->drawCircle(cx, cy, 10, DIM); gfx->drawCircle(cx, cy, 19, DIM); gfx->drawCircle(cx, cy, R, MID);
@@ -725,7 +729,6 @@ static void drawRadar() {
   gfx->drawLine(cx, cy, cx + (int)(cosf(radarAngle) * R), cy + (int)(sinf(radarAngle) * R), BRIGHT);
   radarAngle = fmodf(radarAngle + 0.35f, 6.28318f);
 
-  // Right-side compact device list
   for (int i = 0; i < 4 && i < (int)scans.size(); i++) {
     int y = 26 + i * 16;
     bool sel = (i == rfListCur);
@@ -735,7 +738,6 @@ static void drawRadar() {
     gfx->setTextColor(MID); gfx->setCursor(70, y + 7); gfx->print(scans[i].rssi); gfx->print("dB");
   }
 
-  // Bottom readout bar with full MAC + proximity band
   gfx->fillRoundRect(6, 96, 116, 24, 3, CARD_BG);
   gfx->drawRoundRect(6, 96, 116, 24, 3, MID);
   if (!scans.empty()) {
@@ -752,10 +754,10 @@ static void drawRadar() {
 
 static void runRfSummary() {
   scans.clear(); rfListCur = 0;
-  scans.push_back({String("WIFI AP:") + lastWifi, "", 0, 0});
-  scans.push_back({String("BLE DEV:") + lastBle, "", 0, 0});
-  scans.push_back({String("WARD:") + wardriveTotal, "", 0, 0});
-  scans.push_back({String("DEAUTH:") + deauthCount, "", 0, 0});
+  scans.push_back({String("WIFI AP:") + lastWifi, "", 0, 0, "", 0});
+  scans.push_back({String("BLE DEV:") + lastBle, "", 0, 0, "", 0});
+  scans.push_back({String("WARD:") + wardriveTotal, "", 0, 0, "", 0});
+  scans.push_back({String("DEAUTH:") + deauthCount, "", 0, 0, "", 0});
   rfStatus = wifiCloneActive ? ("CLONE:" + selectedSSID.substring(0, 8)) : "SESSION AUDIT";
   uiDirty = true;
 }
@@ -763,22 +765,31 @@ static void runDnsLookupTarget(const String &host) {
   scans.clear(); rfListCur = 0; drawScanProgress("DNS LOOKUP", host.c_str(), 25);
   if (!joinWifi()) { rfStatus = "WIFI FAIL"; uiDirty = true; return; }
   IPAddress ip; bool ok = WiFi.hostByName(host.c_str(), ip); radioOff();
-  scans.push_back({ok ? ip.toString() : String("FAIL"), host, 0, 0});
+  scans.push_back({ok ? ip.toString() : String("FAIL"), host, 0, 0, "", 0});
   rfStatus = ok ? (host + " OK") : "DNS FAIL"; pulseVibro(ok ? 50 : 120); uiDirty = true;
 }
 static void runGattProbeTarget(const Scan &dev) {
   scans.clear(); rfListCur = 0; gattAddr = dev.bssid.length() ? dev.bssid : dev.full;
   drawScanProgress("GATT EXPLORE", gattAddr.c_str(), 35);
   NimBLEClient *cli = NimBLEDevice::createClient();
-  bool ok = cli && cli->connect(NimBLEAddress(gattAddr.c_str()));
+  NimBLEAddress addr(std::string(gattAddr.c_str()), BLE_ADDR_PUBLIC);
+  bool ok = cli && cli->connect(addr);
+  if (!ok && cli) {
+    NimBLEAddress randAddr(std::string(gattAddr.c_str()), BLE_ADDR_RANDOM);
+    ok = cli->connect(randAddr);
+  }
   if (ok) {
-    auto *svcs = cli->getServices(false);
-    int n = svcs ? (int)svcs->size() : 0;
-    scans.push_back({String("SVCS: ") + n, gattAddr, dev.rssi, 0});
-    if (svcs) for (auto &kv : *svcs) if (kv && (int)scans.size() < 6) scans.push_back({String(kv->getUUID().toString().c_str()).substring(0, 12), gattAddr, 0, 0});
+    const auto &svcs = cli->getServices(false);
+    int n = (int)svcs.size();
+    scans.push_back({String("SVCS: ") + n, gattAddr, dev.rssi, 0, gattAddr, 0});
+    for (auto *kv : svcs) {
+      if (kv && (int)scans.size() < 6) {
+        scans.push_back({String(kv->getUUID().toString().c_str()).substring(0, 12), gattAddr, 0, 0, "", 0});
+      }
+    }
     cli->disconnect();
   } else {
-    scans.push_back({"CONN FAIL", gattAddr, dev.rssi, 0});
+    scans.push_back({"CONN FAIL", gattAddr, dev.rssi, 0, gattAddr, 0});
   }
   if (cli) NimBLEDevice::deleteClient(cli);
   rfStatus = ok ? "GATT READ OK" : "GATT FAIL"; pulseVibro(ok ? 60 : 120); uiDirty = true;
@@ -909,7 +920,6 @@ static void render(uint32_t now) {
     else if (rfCur == 9 && !scans.empty()) centre(112, 1, MID, "CLK: READ GATT");
     else if (rfCur == 16 && !scans.empty()) centre(112, 1, MID, "CLK: RESOLVE");
     else if (rfCur == 17 && !scans.empty()) centre(112, 1, MID, "CLK: PING/BUZZ");
-    else if (rfCur == 24 && !scans.empty()) centre(112, 1, MID, "CLK: SEND WOL");
     else if (rfCur == 27) centre(112, 1, MID, wifiCloneActive ? "CLK:STOP CLONE" : "CLK:CLONE SEL");
     cachedMode = mode; uiDirty = false; return;
   }
@@ -964,7 +974,8 @@ static void runBleScan() {
 static void runChannelScan() {
   vibroStop(); scans.clear(); memset(chanCount, 0, sizeof(chanCount)); rfDetailActive = false; rfStatus = "CHAN SWEEP...";
   drawScanProgress("CHAN GRAPH", "SCANNING 1-13...", 20);
-  if (bleInit) NimBLEDevice::getAdvertising()->stop(); WiFi.mode(WIFI_STA); WiFi.disconnect();
+  if (bleInit) { NimBLEDevice::getAdvertising()->stop(); }
+  WiFi.mode(WIFI_STA); WiFi.disconnect();
   int n = WiFi.scanNetworks(false, true); lastWifi = max(n, 0);
   for (int i = 0; i < n; i++) { int ch = WiFi.channel(i); if (ch >= 1 && ch <= 13) chanCount[ch]++; }
   WiFi.scanDelete(); radioOff(); rfStatus = String("APS: ") + lastWifi; drawScanProgress("CHAN GRAPH", rfStatus.c_str(), 100); pulseVibro(45); uiDirty = true;
@@ -987,22 +998,25 @@ static void runTrackerScan() {
 }
 static void runBeacon() {
   scans.clear();
-  if (!beaconOn) { if (bleInit) { NimBLEAdvertising *adv = NimBLEDevice::getAdvertising(); adv->stop(); NimBLEAdvertisementData d; d.setName("I'M WATCHING YOU"); adv->setAdvertisementData(d); adv->start(); } beaconOn = true; rfStatus = "BROADCASTING..."; scans.push_back({"I'M WATCHING", "I'M WATCHING YOU", 0, 0}); }
+  if (!beaconOn) { if (bleInit) { NimBLEAdvertising *adv = NimBLEDevice::getAdvertising(); adv->stop(); NimBLEAdvertisementData d; d.setName("I'M WATCHING YOU"); adv->setAdvertisementData(d); adv->start(); } beaconOn = true; rfStatus = "BROADCASTING..."; scans.push_back({"I'M WATCHING", "I'M WATCHING YOU", 0, 0, "", 0}); }
   else { if (bleInit) { NimBLEAdvertising *adv = NimBLEDevice::getAdvertising(); adv->stop(); NimBLEAdvertisementData d; d.setName(DEVICE_NAME); d.addServiceUUID(NimBLEUUID(SVC_UUID)); adv->setAdvertisementData(d); adv->start(); } beaconOn = false; rfStatus = "BEACON OFF"; }
   rfListCur = 0; pulseVibro(60); uiDirty = true;
 }
 static const char *DNS_HOSTS[] = {"google.com","bbc.co.uk","github.com","example.com"};
-static void runDnsPick() { scans.clear(); for (auto *h : DNS_HOSTS) scans.push_back({String(h).substring(0, 12), h, 0, 0}); rfListCur = 0; rfStatus = "PICK HOST, CLICK"; uiDirty = true; }
+static void runDnsPick() { scans.clear(); for (auto *h : DNS_HOSTS) scans.push_back({String(h).substring(0, 12), h, 0, 0, "", 0}); rfListCur = 0; rfStatus = "PICK HOST, CLICK"; uiDirty = true; }
 static void startClone(int idx) {
   if (idx < 0 || idx >= (int)scans.size()) { rfStatus = "NO AP SELECTED"; return; }
   const Scan &ap = scans[idx]; selectedSSID = ap.full; cloneChannel = constrain(ap.channel, 1, 13);
-  vibroStop(); if (bleInit) NimBLEDevice::getAdvertising()->stop(); WiFi.mode(WIFI_AP);
+  vibroStop(); if (bleInit) { NimBLEDevice::getAdvertising()->stop(); }
+  WiFi.mode(WIFI_AP);
   bool ok = WiFi.softAP(selectedSSID.c_str(), nullptr, cloneChannel, 0, 4); wifiCloneActive = ok;
   rfStatus = ok ? (String("CLONE c") + cloneChannel + ":" + selectedSSID.substring(0, 8)) : "SOFTAP FAIL"; pulseVibro(ok ? 60 : 120); uiDirty = true;
 }
 static void runWiFiSelect() {
   vibroStop(); scans.clear(); memset(chanCount, 0, sizeof(chanCount)); selectedNetworkIndex = -1; rfListCur = 0; rfStatus = "SELECT NETWORK...";
-  drawScanProgress("WIFI CLONE", "SCANNING APS...", 20); if (bleInit) NimBLEDevice::getAdvertising()->stop(); WiFi.mode(WIFI_STA); WiFi.disconnect(); int n = WiFi.scanNetworks(false, true);
+  drawScanProgress("WIFI CLONE", "SCANNING APS...", 20);
+  if (bleInit) { NimBLEDevice::getAdvertising()->stop(); }
+  WiFi.mode(WIFI_STA); WiFi.disconnect(); int n = WiFi.scanNetworks(false, true);
   for (int i = 0; i < n; i++) {
     String ssid = WiFi.SSID(i); if (!ssid.length()) continue; int ch = WiFi.channel(i); if (ch >= 1 && ch <= 13) chanCount[ch]++;
     scans.push_back({ssid.substring(0, 12), ssid, WiFi.RSSI(i), ch, WiFi.BSSIDstr(i), (int)WiFi.encryptionType(i)});
@@ -1050,7 +1064,8 @@ static bool syncNtp(bool show) {
   uiDirty = true; return ok;
 }
 static void sendGb(const String &msg) {
-  if (!bleConn || !txChar) return; String m = msg + "\r\n"; bleBlueUntil = millis() + 60000UL;
+  if (!bleConn || !txChar) { return; }
+  String m = msg + "\r\n"; bleBlueUntil = millis() + 60000UL;
   for (size_t i = 0; i < m.length(); i += 20) { size_t n = min((size_t)20, m.length() - i); txChar->setValue((const uint8_t *)m.c_str() + i, n); txChar->notify(); }
 }
 class SrvCb : public NimBLEServerCallbacks {
@@ -1127,18 +1142,23 @@ static void loadPrefs() {
 static void radioOff() { if (wifiCloneActive) return; WiFi.disconnect(true); WiFi.mode(WIFI_OFF); if (bleInit) NimBLEDevice::getAdvertising()->start(); }
 static bool joinWifi() {
   if (!wifiCount || !savedSsid.length()) return false;
-  if (bleInit) NimBLEDevice::getAdvertising()->stop();
+  if (bleInit) { NimBLEDevice::getAdvertising()->stop(); }
   WiFi.mode(WIFI_STA); WiFi.begin(savedSsid.c_str(), savedPass.c_str());
   uint32_t t0 = millis(); while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) delay(250);
   if (WiFi.status() == WL_CONNECTED) { wifiBlueUntil = millis() + 60000UL; return true; }
   radioOff(); return false;
 }
+static void sortScans() {
+  std::sort(scans.begin(), scans.end(), [](const Scan &a, const Scan &b) { return a.rssi > b.rssi; });
+  if (!scans.empty()) setLeds(constrain((scans[0].rssi + 90) / 12, 0, 4));
+}
 static void runWifiScan() {
   scans.clear(); rfListCur = 0; rfDetailActive = false; drawScanProgress("WIFI SCAN", "SCANNING...", 20);
-  if (bleInit) NimBLEDevice::getAdvertising()->stop(); WiFi.mode(WIFI_STA); WiFi.disconnect();
+  if (bleInit) { NimBLEDevice::getAdvertising()->stop(); }
+  WiFi.mode(WIFI_STA); WiFi.disconnect();
   int n = WiFi.scanNetworks(false, true); lastWifi = max(n, 0);
   for (int i = 0; i < min(n, 12); i++) { String ssid = WiFi.SSID(i); if (ssid.length()) scans.push_back({ssid.substring(0, 12), ssid, WiFi.RSSI(i), WiFi.channel(i), WiFi.BSSIDstr(i), (int)WiFi.encryptionType(i)}); }
-  WiFi.scanDelete(); radioOff(); rfStatus = String("APS: ") + (int)scans.size(); uiDirty = true;
+  WiFi.scanDelete(); radioOff(); sortScans(); rfStatus = String("APS: ") + (int)scans.size(); uiDirty = true;
 }
 static void runGitHubOta() { rfStatus = "OTA READY"; uiDirty = true; }
 static void runHardReset() { prefs.begin("dionos", false); prefs.clear(); prefs.end(); ESP.restart(); }
@@ -1276,7 +1296,7 @@ void loop() {
 
   if (now - lastTick >= 80) { render(now); lastTick = now; if (canvasHash() != fbHash) flushGfx(); }
   if (screenSleeping && !bleConn && !vibroOffAt && !wifiCloneActive) {
-    if (!advStoppedForSleep) { if (bleInit) NimBLEDevice::getAdvertising()->stop(); radioOff(); advStoppedForSleep = true; }
+    if (!advStoppedForSleep) { if (bleInit) { NimBLEDevice::getAdvertising()->stop(); } radioOff(); advStoppedForSleep = true; }
   } else if (advStoppedForSleep && bleInit && !bleConn && !screenSleeping) {
     NimBLEDevice::getAdvertising()->start(); advStoppedForSleep = false;
   }
