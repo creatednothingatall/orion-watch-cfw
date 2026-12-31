@@ -1,13 +1,17 @@
-// DIONOS - Orion Watch CFW v6.0.5
+// DIONOS - Orion Watch CFW v6.0.6
 // Keeps v5.1.5 hardware/power safety: LEDC PWM on {6, 1, 4}, IO45/IO33 digital probes,
 // 1800ms hold-BTN_BACK shutdown, POWEROFF untouched in setup(), battCal 4.30f.
-// New in v6.0.5:
-// - SHOWCASE apps: CROWD RADAR, REACTION, SCREENSAVER (Matrix/3D Cube/Synthwave),
-//   SOS BEACON, GEIGER EMF Meter, and PARTY VISUALISER (synced to Metronome BPM).
-// - METRONOME: Tap-Tempo BPM + synced LED beat flashes.
-// - M_CHARGE: Retro orange Nixie-style charging desk clock + smooth 60s inner border.
+// v6.0.6 fixes & features:
+// - Includes HTTPClient.h and NetworkClientSecure.h (no duplicate runGitHubOta).
+// - Dedicated M_OTA screen with UPDATE_SIZE_UNKNOWN fallback for GitHub releases.
+// - Single smooth-interpolated internal 60s border (x=5, y=5, 118x118).
+// - SHOWCASE apps: CROWD RADAR, REACTION, SCREENSAVER, SOS BEACON, GEIGER EMF, PARTY VIS.
+// - Smoothed M_PARTY equalizer bars + METRONOME tap-tempo & synced LED beat flashes.
+// - Retro orange Nixie-tube charging desk clock (M_CHARGE).
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
+#include <HTTPClient.h>
+#include <NetworkClientSecure.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
 #include <Update.h>
@@ -33,7 +37,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "6.0.5"
+#define FW_VERSION "6.0.6"
 #endif
 
 #ifndef DIONOS_SWAP_RGB565
@@ -105,7 +109,7 @@ enum Mode { M_WATCH, M_MENU, M_TIME, M_WIFI_PICK, M_WIFI_PASS, M_SYS,
             M_CALC, M_SUBNET, M_HEX, M_FLASH, M_QR, M_POMO, M_AGENDA, M_CAMERA, M_BATGRAPH,
             M_CALL, M_TOTP, M_PASSGEN, M_DICE, M_METRO, M_MORSE, M_MOON, M_NAV,
             M_WIFI_SAVED, M_LEDTEST, M_UNIT, M_RESIST, M_SIMON, M_BREATH, M_CHARGE,
-            M_CROWD, M_REACT, M_DEMO, M_SOS, M_GEIGER, M_PARTY };
+            M_CROWD, M_REACT, M_DEMO, M_SOS, M_GEIGER, M_PARTY, M_OTA };
 static Mode mode = M_WATCH, cachedMode = (Mode)-1;
 static bool uiDirty = true, screenSleeping = false, gfxReady = false;
 static uint32_t lastActivity = 0, lastTick = 0, vibroOffAt = 0, modeEnterAt = 0;
@@ -120,7 +124,7 @@ static const char *CLOCKS[] = {"TIMER","STOPWATCH","ALARM"};
 
 static const char *APP_CATS[] = {"SHOWCASE","CALCULATORS","STRESS & BODY","TOOLS & RF","INFO & NAV"};
 static const int APP_CAT_ITEMS[5][8] = {
-  {21, 22, 23, 24, 25, 26, -1, -1}, // SHOWCASE: Crowd, React, Demo, SOS, Geiger, Party Vis
+  {21, 22, 23, 24, 25, 26, -1, -1},
   {0, 1, 2, 17, 18, -1, -1, -1},
   {5, 20, 12, 19, -1, -1, -1, -1},
   {3, 4, 7, 9, 10, 11, 13, 16},
@@ -247,6 +251,8 @@ static bool writeRtc(time_t epoch);
 static void formatChargeTime(char *out, size_t len);
 static void runWifiScan();
 static void sortScans();
+static void render(uint32_t now);
+static void flushGfx();
 
 static int lastWifi = 0, lastBle = 0, chanCount[14] = {0};
 static float radarAngle = 0;
@@ -298,13 +304,20 @@ static bool morseQuiz = false;
 static String gattAddr;
 
 // ---- Showcase / Crowd-Pleaser state ----
-static int reactState = 0; // 0=idle, 1=wait, 2=GO, 3=result, 4=tooSoon
+static int reactState = 0;
 static uint32_t reactGoAt = 0, reactResultMs = 0, reactBestMs = 9999;
-static int demoMode = 0;   // 0=Matrix, 1=3D Cube, 2=Synthwave Grid
+static int demoMode = 0;
 static uint8_t matDrop[16];
 static bool sosStrobe = false;
 static uint32_t geigerNextTick = 0;
 static int geigerLevel = 12;
+static int partyBars[8] = {18, 24, 30, 36, 36, 30, 24, 18};
+static uint32_t partyNextBar = 0;
+
+// ---- OTA state ----
+static String otaStatus = "CLK: CHECK GH";
+static int otaPct = -1;
+static bool otaBusy = false;
 
 static int wrap(int v, int n) { return (v % n + n) % n; }
 static uint8_t bin2bcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
@@ -319,7 +332,7 @@ static void applyTheme(int idx) {
 }
 static bool bleGlowActive(uint32_t now) { return bleConn || (bleBlueUntil && (int32_t)(now - bleBlueUntil) < 0); }
 static bool wifiGlowActive(uint32_t now) { return WiFi.status() == WL_CONNECTED || wifiCloneActive || (wifiBlueUntil && (int32_t)(now - wifiBlueUntil) < 0); }
-static bool isAppOrRfMode(Mode m) { return m != M_WATCH && m != M_MENU && m != M_OPTIONS && m != M_THEMES && m != M_CLOCKS && m != M_ALERTS && m != M_REPLY && m != M_CHARGE; }
+static bool isAppOrRfMode(Mode m) { return m != M_WATCH && m != M_MENU && m != M_OPTIONS && m != M_THEMES && m != M_CLOCKS && m != M_ALERTS && m != M_REPLY && m != M_CHARGE && m != M_OTA; }
 
 static float calibrateBatteryAdc() {
   batDiag.charging = (digitalRead(CHRG_IN) == LOW); batDiag.battCal = battCal;
@@ -591,30 +604,22 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
   cachedMode = M_WATCH; cachedVolts = vbat; uiDirty = false;
 }
 
-// ---- Retro Orange Nixie-Tube Charging Desk Clock ----
 static void drawNixieCharge(struct tm *t, float vbat, uint32_t now) {
   gfx->fillScreen(BG);
   drawSquarePerimeter60(t, now);
-  int hr = (t && t->tm_year >= 70) ? t->tm_hour : 0;
-  int mn = (t && t->tm_year >= 70) ? t->tm_min : 0;
-  int digits[4] = {hr / 10, hr % 10, mn / 10, mn % 10};
-  int xs[4] = {13, 38, 69, 94};
+  int hr = (t && t->tm_year >= 70) ? t->tm_hour : 0, mn = (t && t->tm_year >= 70) ? t->tm_min : 0;
+  int digits[4] = {hr / 10, hr % 10, mn / 10, mn % 10}, xs[4] = {13, 38, 69, 94};
   for (int i = 0; i < 4; i++) {
     gfx->fillRoundRect(xs[i], 28, 22, 42, 4, 0x2080);
     gfx->drawRoundRect(xs[i], 28, 22, 42, 4, px565(PIP_AMBER_D));
     for (int gy = 32; gy < 68; gy += 6) gfx->drawFastHLine(xs[i] + 2, gy, 18, 0x1840);
-    gfx->setTextSize(3); gfx->setTextColor(px565(PIP_ORANGE));
-    gfx->setCursor(xs[i] + 3, 39); gfx->print(digits[i]);
+    gfx->setTextSize(3); gfx->setTextColor(px565(PIP_ORANGE)); gfx->setCursor(xs[i] + 3, 39); gfx->print(digits[i]);
   }
-  if ((now / 500) % 2 == 0) {
-    gfx->fillCircle(64, 42, 2, px565(AMBER));
-    gfx->fillCircle(64, 56, 2, px565(AMBER));
-  }
+  if ((now / 500) % 2 == 0) { gfx->fillCircle(64, 42, 2, px565(AMBER)); gfx->fillCircle(64, 56, 2, px565(AMBER)); }
   int pct = battPct(vbat);
   drawProgressBar(16, 80, 96, 10, pct, px565(PIP_ORANGE));
   char b[28]; snprintf(b, sizeof(b), "CHG %d%%  %.2fV", pct, vbat);
-  centre(98, 1, px565(AMBER), b);
-  centre(110, 1, MID, "NIXIE DESK CLOCK");
+  centre(98, 1, px565(AMBER), b); centre(110, 1, MID, "NIXIE DESK CLOCK");
 }
 
 static void drawRadar() {
@@ -647,7 +652,6 @@ static void drawRadar() {
 static void drawAppGraphics(uint32_t now, float vbat) {
   char b[36];
   if (mode == M_SOS) {
-    // Real SOS pattern: ... --- ...
     static const uint16_t SOS_MS[] = {200,200,200,200,200,500, 500,200,500,200,500,500, 200,200,200,200,200,1200};
     static int sIdx = 0; static uint32_t sNext = 0;
     if ((int32_t)(now - sNext) >= 0) { sIdx = (sIdx + 1) % (sosStrobe ? 2 : 18); sNext = now + (sosStrobe ? 90 : SOS_MS[sIdx]); }
@@ -663,26 +667,22 @@ static void drawAppGraphics(uint32_t now, float vbat) {
     if (demoMode == 0) {
       for (int c = 0; c < 16; c++) {
         int y = matDrop[c];
-        gfx->setTextSize(1); gfx->setTextColor(WHITE);
-        gfx->setCursor(c * 8, y); gfx->print((char)(33 + (now / 50 + c * 7) % 60));
+        gfx->setTextSize(1); gfx->setTextColor(WHITE); gfx->setCursor(c * 8, y); gfx->print((char)(33 + (now / 50 + c * 7) % 60));
         gfx->setTextColor(BRIGHT); gfx->setCursor(c * 8, y - 8); gfx->print((char)(33 + (now / 70 + c * 3) % 60));
         gfx->setTextColor(MID); gfx->setCursor(c * 8, y - 16); gfx->print((char)(33 + (now / 90 + c * 5) % 60));
         matDrop[c] = (uint8_t)((matDrop[c] + 6) % 140);
       }
     } else if (demoMode == 1) {
-      float a = now * 0.0025f; float ca = cosf(a), sa = sinf(a);
-      int px[8], py[8];
+      float a = now * 0.0025f; float ca = cosf(a), sa = sinf(a); int px[8], py[8];
       for (int i = 0; i < 8; i++) {
         float x = (i & 1) ? 1 : -1, y = (i & 2) ? 1 : -1, z = (i & 4) ? 1 : -1;
-        float rx = x * ca - z * sa, rz = x * sa + z * ca;
-        float sc = 56.0f / (rz + 3.2f);
+        float rx = x * ca - z * sa, rz = x * sa + z * ca, sc = 56.0f / (rz + 3.2f);
         px[i] = 64 + (int)(rx * sc); py[i] = 64 + (int)(y * sc);
       }
       const int E[12][2] = {{0,1},{1,3},{3,2},{2,0},{4,5},{5,7},{7,6},{6,4},{0,4},{1,5},{2,6},{3,7}};
       for (auto &e : E) gfx->drawLine(px[e[0]], py[e[0]], px[e[1]], py[e[1]], RING_COL);
       centre(110, 1, BRIGHT, "3D CUBE  CLK:NEXT");
     } else {
-      // Synthwave horizon grid
       gfx->drawCircle(64, 52, 22, px565(PIP_ORANGE));
       for (int gy = 56; gy < 128; gy += 10) gfx->drawFastHLine(0, gy, 128, RING_COL);
       for (int gx = -90; gx <= 90; gx += 22) gfx->drawLine(64, 56, 64 + gx, 128, BRIGHT);
@@ -696,11 +696,9 @@ static void drawAppGraphics(uint32_t now, float vbat) {
     int est = max(1, (lastBle + lastWifi) / 2);
     for (int i = 0; i < min(est, 6); i++) {
       int px = 18 + (i % 3) * 34, py = 32 + (i / 3) * 26;
-      gfx->fillCircle(px, py + 4, 5, RING_COL);
-      gfx->fillRoundRect(px - 6, py + 10, 12, 10, 3, BRIGHT);
+      gfx->fillCircle(px, py + 4, 5, RING_COL); gfx->fillRoundRect(px - 6, py + 10, 12, 10, 3, BRIGHT);
     }
-    snprintf(b, sizeof(b), "~%d NEARBY", est);
-    centre(92, 2, WHITE, b);
+    snprintf(b, sizeof(b), "~%d NEARBY", est); centre(92, 2, WHITE, b);
     centre(110, 1, MID, est > 5 ? "CROWDED  CLK:SCAN" : "QUIET  CLK:SCAN");
   } else if (mode == M_REACT) {
     if (reactState == 0) {
@@ -711,22 +709,17 @@ static void drawAppGraphics(uint32_t now, float vbat) {
       centre(52, 2, px565(AMBER), "WAIT...");
       if ((int32_t)(now - reactGoAt) >= 0) { reactState = 2; reactGoAt = now; pulseVibro(80); }
     } else if (reactState == 2) {
-      gfx->fillScreen(px565(PIP_ORANGE));
-      centre(48, 3, BG, "NOW!");
+      gfx->fillScreen(px565(PIP_ORANGE)); centre(48, 3, BG, "NOW!");
     } else if (reactState == 3) {
-      snprintf(b, sizeof(b), "%lums", (unsigned long)reactResultMs);
-      centre(42, 3, BRIGHT, b);
+      snprintf(b, sizeof(b), "%lums", (unsigned long)reactResultMs); centre(42, 3, BRIGHT, b);
       centre(78, 1, RING_COL, reactResultMs < 220 ? "NINJA!" : (reactResultMs < 350 ? "SHARP!" : "SLOW!"));
       centre(102, 1, MID, "CLK: RETRY");
-    } else {
-      centre(52, 2, px565(WARN), "EARLY!"); centre(98, 1, MID, "CLK: RETRY");
-    }
+    } else { centre(52, 2, px565(WARN), "EARLY!"); centre(98, 1, MID, "CLK: RETRY"); }
   } else if (mode == M_GEIGER) {
     if ((int32_t)(now - geigerNextTick) >= 0) {
       int density = constrain(lastBle * 8 + lastWifi * 4 + (int)(esp_random() % 18), 5, 100);
       geigerLevel = (geigerLevel * 3 + density) / 4;
-      int gap = map(geigerLevel, 5, 100, 750, 85);
-      geigerNextTick = now + gap + (esp_random() % 120);
+      geigerNextTick = now + map(geigerLevel, 5, 100, 750, 85) + (esp_random() % 120);
       pulseVibro(18);
     }
     gfx->drawCircle(64, 86, 42, MID); gfx->fillRect(10, 86, 108, 40, BG);
@@ -736,13 +729,16 @@ static void drawAppGraphics(uint32_t now, float vbat) {
     snprintf(b, sizeof(b), "%d CPM  %s", geigerLevel * 4, geigerLevel > 70 ? "HIGH" : "LOW");
     centre(98, 1, geigerLevel > 70 ? px565(WARN) : BRIGHT, b);
   } else if (mode == M_PARTY) {
-    int beatPhase = (int)((now % (60000UL / max(30, metroBpm))) * 100 / (60000UL / max(30, metroBpm)));
-    bool flash = beatPhase < 22;
-    for (int i = 0; i < 8; i++) {
-      int h = 14 + (int)((esp_random() % 42)) + (flash ? 24 : 0);
-      h = min(h, 76);
-      gfx->fillRoundRect(10 + i * 14, 100 - h, 10, h, 2, flash ? RING_COL : BRIGHT);
+    uint32_t period = 60000UL / max(30, metroBpm);
+    bool flash = (now % period) < (period / 5);
+    if ((int32_t)(now - partyNextBar) >= 0) {
+      partyNextBar = now + 75UL;
+      for (int i = 0; i < 8; i++) {
+        int target = 16 + (int)(esp_random() % 40) + (flash ? 20 : 0);
+        partyBars[i] = (partyBars[i] * 2 + min(target, 74)) / 3;
+      }
     }
+    for (int i = 0; i < 8; i++) gfx->fillRoundRect(10 + i * 14, 100 - partyBars[i], 10, partyBars[i], 2, flash ? RING_COL : BRIGHT);
     snprintf(b, sizeof(b), "%d BPM", metroBpm); centre(106, 1, WHITE, b);
     if (flash) applyNotifyLeds(true, true, false, true); else ledsDetachOff();
   } else if (mode == M_CALC) {
@@ -777,8 +773,7 @@ static void drawAppGraphics(uint32_t now, float vbat) {
     drawProgressBar(14, 72, 100, 12, (int)((pomoRemain * 100UL) / ((pomoBreak ? 5 : 25) * 60000UL)), pomoBreak ? RING_COL : BRIGHT);
     centre(96, 1, px565(AMBER), pomoBreak ? "BREAK CYCLE" : "FOCUS CYCLE");
   } else if (mode == M_TOTP) {
-    gfx->fillRoundRect(12, 34, 104, 34, 4, CARD_BG); gfx->drawRoundRect(12, 34, 104, 34, 4, RING_COL);
-    centre(44, 2, WHITE, "849201");
+    gfx->fillRoundRect(12, 34, 104, 34, 4, CARD_BG); gfx->drawRoundRect(12, 34, 104, 34, 4, RING_COL); centre(44, 2, WHITE, "849201");
     int rem = 30 - (int)(time(nullptr) % 30); drawProgressBar(14, 78, 100, 10, (rem * 100) / 30, RING_COL);
     snprintf(b, sizeof(b), "ROTATE %ds", rem); centre(98, 1, MID, b);
   } else if (mode == M_PASSGEN) {
@@ -788,8 +783,7 @@ static void drawAppGraphics(uint32_t now, float vbat) {
     drawProgressBar(14, 88, 100, 10, genPass.length() ? 92 : 0, BRIGHT);
   } else if (mode == M_DICE) {
     gfx->fillRoundRect(38, 30, 52, 52, 8, CARD_BG); gfx->drawRoundRect(38, 30, 52, 52, 8, RING_COL);
-    snprintf(b, sizeof(b), "%d", diceVal); centre(44, 3, WHITE, b);
-    centre(94, 1, px565(AMBER), coinVal ? "COIN: HEADS" : "COIN: TAILS");
+    snprintf(b, sizeof(b), "%d", diceVal); centre(44, 3, WHITE, b); centre(94, 1, px565(AMBER), coinVal ? "COIN: HEADS" : "COIN: TAILS");
   } else if (mode == M_METRO) {
     snprintf(b, sizeof(b), "%d BPM", metroBpm); centre(34, 2, RING_COL, b);
     int swing = 16 + (int)(sinf(now * (metroBpm / 60.0f) * 0.06f) * 44.0f);
@@ -797,8 +791,7 @@ static void drawAppGraphics(uint32_t now, float vbat) {
     centre(94, 1, MID, metroRun ? "TAP CLK: BPM" : "PAUSED CLK:GO");
   } else if (mode == M_MORSE) {
     static const char *MORSE[] = {".-","-...","-.-.","-..",".","..-.","--.","....","..",".---","-.-",".-..","--","-.","---",".--.","--.-",".-.","...","-","..-","...-",".--","-..-","-.--","--.."};
-    centre(30, 3, WHITE, morseQuiz ? "?" : String((char)('A' + morseLetter)));
-    centre(66, 2, RING_COL, MORSE[morseLetter]);
+    centre(30, 3, WHITE, morseQuiz ? "?" : String((char)('A' + morseLetter))); centre(66, 2, RING_COL, MORSE[morseLetter]);
     centre(100, 1, MID, morseQuiz ? "L/R:GUESS CLK:CHK" : "L/R:CHAR CLK:BUZZ");
   } else if (mode == M_MOON) {
     double age = fmod((time(nullptr) - 947182440) / 86400.0, 29.53058867); if (age < 0) age += 29.53058867;
@@ -829,8 +822,7 @@ static void drawAppGraphics(uint32_t now, float vbat) {
     setLeds(step == 0 ? 1 : 0, false); setRgb(step == 1, step == 2, step == 3); probeTopLedsDigital(step, true);
     static const char *LBL[] = {"IO6 METER","IO1 RGB_R","IO4 RGB_G","ALL PWM","IO45 PROBE","IO33 PROBE"};
     gfx->fillRoundRect(14, 36, 100, 32, 4, CARD_BG); gfx->drawRoundRect(14, 36, 100, 32, 4, RING_COL);
-    centre(46, 2, WHITE, LBL[step]); drawProgressBar(14, 78, 100, 10, (ledBright + 1) * 33, RING_COL);
-    centre(98, 1, MID, String("BRI: ") + LED_BRIGHT_L[ledBright]);
+    centre(46, 2, WHITE, LBL[step]); drawProgressBar(14, 78, 100, 10, (ledBright + 1) * 33, RING_COL); centre(98, 1, MID, String("BRI: ") + LED_BRIGHT_L[ledBright]);
   } else if (mode == M_BREATH) {
     if (!breathStart) breathStart = now;
     uint32_t bt = (now - breathStart) % 16000; int ph = bt / 4000, sec = 4 - (bt % 4000) / 1000;
@@ -843,10 +835,8 @@ static void drawAppGraphics(uint32_t now, float vbat) {
 
 static void runRfSummary() {
   scans.clear(); rfListCur = 0;
-  scans.push_back({String("AP:") + lastWifi, "", 0, 0, "", 0});
-  scans.push_back({String("BLE:") + lastBle, "", 0, 0, "", 0});
-  scans.push_back({String("WRD:") + wardriveTotal, "", 0, 0, "", 0});
-  scans.push_back({String("DEA:") + deauthCount, "", 0, 0, "", 0});
+  scans.push_back({String("AP:") + lastWifi, "", 0, 0, "", 0}); scans.push_back({String("BLE:") + lastBle, "", 0, 0, "", 0});
+  scans.push_back({String("WRD:") + wardriveTotal, "", 0, 0, "", 0}); scans.push_back({String("DEA:") + deauthCount, "", 0, 0, "", 0});
   rfStatus = wifiCloneActive ? ("CLONE:" + selectedSSID.substring(0, 8)) : "SESSION AUDIT"; uiDirty = true;
 }
 static void runDnsLookupTarget(const String &host) {
@@ -873,10 +863,46 @@ static void runGattProbeTarget(const Scan &dev) {
   rfStatus = ok ? "GATT READ OK" : "GATT FAIL"; pulseVibro(ok ? 60 : 120); uiDirty = true;
 }
 
+static void runGitHubOta() {
+  if (otaBusy) return;
+  otaBusy = true; otaPct = 5; otaStatus = "WIFI JOIN..."; uiDirty = true; render(millis()); flushGfx();
+  if (!joinWifi()) { otaStatus = "WIFI FAIL"; otaPct = -1; otaBusy = false; uiDirty = true; return; }
+  NetworkClientSecure client; client.setInsecure();
+  HTTPClient https; https.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS); https.setTimeout(15000);
+  otaPct = 20; otaStatus = "FETCH BIN..."; uiDirty = true; render(millis()); flushGfx();
+  if (!https.begin(client, OTA_CFG.binUrl)) { otaStatus = "HTTP ERR"; otaPct = -1; radioOff(); otaBusy = false; uiDirty = true; return; }
+  int code = https.GET();
+  if (code != HTTP_CODE_OK) { otaStatus = String("HTTP ") + code; otaPct = -1; https.end(); radioOff(); otaBusy = false; uiDirty = true; return; }
+  int totalLen = https.getSize();
+  size_t beginSize = totalLen > 0 ? (size_t)totalLen : (size_t)UPDATE_SIZE_UNKNOWN;
+  if (!Update.begin(beginSize)) { otaStatus = "NO OTA SLOT"; otaPct = -1; https.end(); radioOff(); otaBusy = false; uiDirty = true; return; }
+  WiFiClient *stream = https.getStreamPtr(); uint8_t buf[1024]; size_t written = 0; uint32_t lastUi = 0;
+  while (https.connected() && (totalLen <= 0 || (int)written < totalLen)) {
+    size_t avail = stream->available();
+    if (avail) {
+      int n = stream->readBytes(buf, min(avail, sizeof(buf)));
+      if (n > 0) {
+        written += Update.write(buf, (size_t)n);
+        if (totalLen > 0) otaPct = (int)((written * 100ULL) / (size_t)totalLen);
+        if (millis() - lastUi >= 250) { otaStatus = totalLen > 0 ? (String("FLASH ") + otaPct + "%") : (String("KB ") + (written / 1024)); render(millis()); flushGfx(); lastUi = millis(); }
+      }
+    } else delay(10);
+  }
+  https.end();
+  if (Update.end(true) && Update.isFinished()) { otaPct = 100; otaStatus = "OK! REBOOTING"; render(millis()); flushGfx(); delay(900); ESP.restart(); }
+  else { otaStatus = String("UPD ERR ") + Update.getError(); otaPct = -1; radioOff(); }
+  otaBusy = false; uiDirty = true;
+}
+
 static void render(uint32_t now) {
   if (screenSleeping) return;
   time_t s = time(nullptr); struct tm *t = localtime(&s); float vbat = battVolts();
   if (ringing) { if (!ringingDrawn) { frame(ringingLabel.c_str()); centre(48, 2, px565(WARN), "BUZZ!"); centre(80, 1, BRIGHT, "CLK/BACK: STOP"); ringingDrawn = true; cachedMode = (Mode)-1; } return; }
+  if (mode == M_OTA) {
+    frame("OTA UPDATE"); centre(34, 1, MID, String("CUR v") + FW_VERSION); centre(52, 1, px565(AMBER), otaStatus);
+    if (otaPct >= 0) drawProgressBar(14, 72, 100, 12, otaPct, RING_COL);
+    centre(98, 1, BRIGHT, otaBusy ? "DO NOT UNPLUG" : "CLK: START  BACK:EX"); cachedMode = mode; uiDirty = false; return;
+  }
   if (mode == M_CHARGE) { drawNixieCharge(t, vbat, now); cachedMode = mode; uiDirty = false; return; }
   if (mode == M_WATCH)  { drawWatch(t, vbat, now); return; }
   if (mode == M_MENU)   { drawList("MENU", MENU, countOf(MENU), menuCur, 24, 16, "", ""); return; }
@@ -1133,7 +1159,7 @@ static int daysFromCivil(int y, int m, int d) {
 static bool writeRtc(time_t epoch) {
   struct tm t; gmtime_r(&epoch, &t); Wire.beginTransmission(RTC_ADDR); Wire.write(0x02);
   Wire.write(bin2bcd(t.tm_sec) & 0x7F); Wire.write(bin2bcd(t.tm_min) & 0x7F); Wire.write(bin2bcd(t.tm_hour) & 0x3F);
-  Wire.write(bin2bcd(t.tm_mday) & 0x3F); Wire.write(t.tm_wday & 0x07); Wire.write(bin2bcd(t.tm_mon + 1) & 0x1F); Wire.write(bin2bcd((t.tm_year + 1900) % 100));
+  Wire.write(bin2bcd(t.tm_mday) & 0x3F); Wire.write(bin2bcd(t.tm_wday & 0x07); Wire.write(bin2bcd(t.tm_mon + 1) & 0x1F); Wire.write(bin2bcd((t.tm_year + 1900) % 100));
   rtcOk = Wire.endTransmission() == 0; return rtcOk;
 }
 static bool readRtc() {
@@ -1179,7 +1205,6 @@ static void runWifiScan() {
   for (int i = 0; i < min(n, 12); i++) { String ssid = WiFi.SSID(i); if (ssid.length()) scans.push_back({ssid.substring(0, 12), ssid, WiFi.RSSI(i), WiFi.channel(i), WiFi.BSSIDstr(i), (int)WiFi.encryptionType(i)}); }
   WiFi.scanDelete(); radioOff(); sortScans(); rfStatus = String("APS: ") + (int)scans.size(); uiDirty = true;
 }
-static void runGitHubOta() { rfStatus = "OTA READY"; uiDirty = true; }
 static void runHardReset() { prefs.begin("dionos", false); prefs.clear(); prefs.end(); ESP.restart(); }
 
 void setup() {
@@ -1215,17 +1240,11 @@ void loop() {
   if (vibroOffAt && (int32_t)(now - vibroOffAt) >= 0) { vibroWrite(false); vibroOffAt = 0; }
   updateClocks(now); ledUpdate(now);
 
-  // Tap-Tempo Metronome beat tick + LED flash
   if (metroRun && mode == M_METRO && (int32_t)(now - metroNext) >= 0) {
-    pulseVibro(30);
-    applyNotifyLeds(true, true, false, true);
-    metroLedOffAt = now + 70UL;
+    pulseVibro(30); applyNotifyLeds(true, true, false, true); metroLedOffAt = now + 70UL;
     metroNext = now + (60000UL / max(30, metroBpm));
   }
-  if (metroLedOffAt && (int32_t)(now - metroLedOffAt) >= 0) {
-    ledsDetachOff();
-    metroLedOffAt = 0;
-  }
+  if (metroLedOffAt && (int32_t)(now - metroLedOffAt) >= 0) { ledsDetachOff(); metroLedOffAt = 0; }
 
   if (mode == M_BATGRAPH && (batHistN == 0 || (now % 5000UL < 100UL))) {
     if (batHistN < 48) batHist[batHistN++] = (uint8_t)battPct(battVolts());
@@ -1240,7 +1259,7 @@ void loop() {
 
   uint32_t activeTimeout = AUTO_OFF[autoOffIdx];
   if (isAppOrRfMode(mode)) { uint32_t appFloor = APP_SLEEP_MS[appSleepIdx]; if (appFloor == 0) activeTimeout = 0; else if (activeTimeout == 0 || appFloor > activeTimeout) activeTimeout = appFloor; }
-  if (!ringing && mode != M_CHARGE && mode != M_DEMO && mode != M_PARTY && mode != M_SOS && !screenSleeping && activeTimeout && now - lastActivity >= activeTimeout) backlight(false);
+  if (!ringing && mode != M_CHARGE && mode != M_DEMO && mode != M_PARTY && mode != M_SOS && mode != M_OTA && !screenSleeping && activeTimeout && now - lastActivity >= activeTimeout) backlight(false);
 
   bool rep = false;
   for (int dir = 0; dir < 2; dir++) {
@@ -1263,7 +1282,7 @@ void loop() {
       case M_METRO: metroBpm = constrain(metroBpm - step * (rep ? 5 : 1), 30, 240); break;
       case M_MORSE: if (morseQuiz) morseGuess = wrap(morseGuess + step, 26); else morseLetter = wrap(morseLetter + step, 26); break;
       case M_RESIST: { int mx = resistSel == 2 ? 7 : 10; resistBand[resistSel] = wrap(resistBand[resistSel] - step, mx); break; }
-      case M_RF_RUN: if (!scans.empty() && !rfDetailActive) { rfListCur = wrap(rfListCur + step, scans.size()); } break;
+      case M_RF_RUN: if (!scans.empty() && !rfDetailActive) rfListCur = wrap(rfListCur + step, scans.size()); break;
       case M_WIFI_PICK: if (!scans.empty()) wifiCur = wrap(wifiCur + step, scans.size()); break;
       default: break;
     }
@@ -1296,6 +1315,7 @@ void loop() {
         case M_CROWD: runBleScan(); mode = M_CROWD; break;
         case M_DEMO: demoMode = (demoMode + 1) % 3; break;
         case M_SOS: sosStrobe = !sosStrobe; break;
+        case M_OTA: runGitHubOta(); break;
         case M_REACT:
           if (reactState == 0 || reactState == 3 || reactState == 4) { reactState = 1; reactGoAt = now + 1500UL + (esp_random() % 2800UL); }
           else if (reactState == 1) reactState = 4;
@@ -1303,12 +1323,8 @@ void loop() {
           break;
         case M_METRO: {
           uint32_t dt = now - metroTapLast;
-          if (metroTapLast && dt >= 250UL && dt <= 2000UL) {
-            metroBpm = constrain((int)(60000UL / dt), 30, 240);
-            metroRun = true; metroNext = now + (60000UL / metroBpm);
-          } else {
-            metroRun = !metroRun; metroNext = now;
-          }
+          if (metroTapLast && dt >= 250UL && dt <= 2000UL) { metroBpm = constrain((int)(60000UL / dt), 30, 240); metroRun = true; metroNext = now + (60000UL / metroBpm); }
+          else { metroRun = !metroRun; metroNext = now; }
           metroTapLast = now; applyNotifyLeds(true, true, false, true); metroLedOffAt = now + 70UL;
           break;
         }
@@ -1330,7 +1346,7 @@ void loop() {
           else if (optCur == 7) { ledBright = wrap(ledBright + 1, 3); savePrefs(); ledPreviewUntil = now + 1500; }
           else if (optCur == 8) { autoOffIdx = wrap(autoOffIdx + 1, 4); savePrefs(); }
           else if (optCur == 9) { appSleepIdx = wrap(appSleepIdx + 1, 4); savePrefs(); }
-          else if (optCur == 10) runGitHubOta();
+          else if (optCur == 10) { otaStatus = "CLK: START"; otaPct = -1; cachedMode = (Mode)-1; mode = M_OTA; }
           else if (optCur == 11) runHardReset();
           else if (optCur == 12) ESP.restart();
           else { backlight(false); mode = M_WATCH; }
@@ -1345,7 +1361,8 @@ void loop() {
     bool wasSleeping = wakeTouch(now);
     if (!wasSleeping) {
       pulseVibro(20);
-      if (mode == M_RF_RUN && rfDetailActive) { rfDetailActive = false; cachedMode = (Mode)-1; }
+      if (mode == M_OTA && !otaBusy) mode = M_OPTIONS;
+      else if (mode == M_RF_RUN && rfDetailActive) { rfDetailActive = false; cachedMode = (Mode)-1; }
       else if (mode == M_THEMES) { applyTheme(themeCur); savePrefs(); mode = M_OPTIONS; }
       else if (mode == M_TIMER || mode == M_STOPWATCH || mode == M_ALARM) mode = M_CLOCKS;
       else if (mode == M_CLOCKS || mode == M_OPTIONS || mode == M_APP_CAT || mode == M_RF_CAT) mode = M_MENU;
