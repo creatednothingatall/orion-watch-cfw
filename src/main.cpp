@@ -1,8 +1,8 @@
-// DIONOS - Orion Watch CFW v5.1.2
+// DIONOS - Orion Watch CFW v5.1.3
 // Keeps LEDC PWM strictly on {6, 1, 4} (GPIO34 removed; GPIO4 blue enabled).
 // Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
 // Prevents M_LEDTEST / M_NAV from being hijacked by M_CHARGE re-wake.
-// Adds 1800ms hold-BTN_BACK hardware shutdown (holds POWEROFF HIGH without esp_deep_sleep_start bounce).
+// Adds 1800ms hold-BTN_BACK shutdown: pulses POWEROFF HIGH for 150ms then releases to INPUT so wake works.
 // Clears ST7735 framebuffer to BG before backlight(true) to prevent white-screen flashes on cold boot.
 // Leaves POWEROFF untouched in setup() to match v5.0.5 power-rail behavior; restores battCal 4.30f (3.50f..5.00f).
 #include <Arduino.h>
@@ -32,7 +32,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "5.1.2"
+#define FW_VERSION "5.1.3"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -492,9 +492,9 @@ static void shutdownSystemNow() {
   pinMode(POWEROFF, OUTPUT);
   digitalWrite(POWEROFF, HIGH);
   delay(150);
-  // Stay parked while POWEROFF cuts the ME6217 LDO latch (avoids esp_deep_sleep_start wake bounce)
+  // Release POWEROFF back to INPUT so the button/LDO wake path isn't permanently clamped
+  pinMode(POWEROFF, INPUT);
   for (;;) {
-    digitalWrite(POWEROFF, HIGH);
     delay(1000);
   }
 }
