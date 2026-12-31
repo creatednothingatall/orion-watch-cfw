@@ -1,8 +1,9 @@
-// DIONOS - Orion Watch CFW v5.1.0
+// DIONOS - Orion Watch CFW v5.1.1
 // Keeps LEDC PWM strictly on {6, 1, 4} (GPIO34 removed; GPIO4 blue enabled).
 // Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
 // Prevents M_LEDTEST / M_NAV from being hijacked by M_CHARGE re-wake.
 // Adds 1800ms hold-BTN_BACK hardware/deep-sleep shutdown + brownout/reset guard + post-boot release check.
+// Restores TFT_BL / screenSleeping cleanly on USB unplug + adds raw BAT_ADC mV in SYS INFO.
 // Raises battCal fallback to 4.85f (clamp 3.50f..5.20f) for low-reading packs.
 // Auto-scans BLE on RSSI RADAR entry + CLK rescan; expands BLE/GB nav parsing.
 // Categorised RF TOOLS and APPS submenus.
@@ -34,7 +35,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "5.1.0"
+#define FW_VERSION "5.1.1"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -350,6 +351,9 @@ static float calibrateBatteryAdc() {
   batDiag.valid = false;
   return battCal;
 }
+static uint32_t battRawMv() {
+  return analogReadMilliVolts(BAT_ADC);
+}
 static float battVolts() {
   static float filtV = -1.0f;
   uint32_t sum = 0;
@@ -474,13 +478,15 @@ static const int BL_DUTY[] = {255, 205, 150, 80, 0};
 static void backlight(bool on) {
   if (on && brightIdx > 0) {
     if (gfxReady) { bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(8); tft->displayOn(); tft->invertDisplay(true); }
-    ledcAttach(TFT_BL, 5000, 8); ledcWrite(TFT_BL, BL_DUTY[brightIdx]);
+    ledcDetach(TFT_BL);
+    ledcAttach(TFT_BL, 5000, 8);
+    ledcWrite(TFT_BL, BL_DUTY[brightIdx]);
     screenSleeping = false;
   } else {
     ledcDetach(TFT_BL); pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, HIGH);
     if (gfxReady) { tft->displayOff(); bus->beginWrite(); bus->writeCommand(0x10); bus->endWrite(); }
     if (digitalRead(CHRG_IN) != LOW) allLedsOff();
-    screenSleeping = !on;
+    screenSleeping = true;
   }
 }
 static bool advStoppedForSleep = false;
@@ -491,6 +497,7 @@ static bool wakeTouch(uint32_t now) {
     if (mode != M_CHARGE) { mode = M_CHARGE; cachedMode = (Mode)-1; }
   }
   if (!screenSleeping) return false;
+  if (brightIdx == 0) brightIdx = 4;
   backlight(true); uiDirty = true; cachedMode = (Mode)-1;
   if (advStoppedForSleep && bleInit && !bleConn) { NimBLEDevice::getAdvertising()->start(); advStoppedForSleep = false; }
   return true;
@@ -678,7 +685,11 @@ static void updateChargeTimer(uint32_t now, float vbat) {
       lastChargeSec = (now - chargeStartMs) / 1000UL;
     }
     chargeActive = false; chargeHitNearFull = false; chargeFullSinceMs = 0; chargeScreenUntil = 0;
-    if (mode == M_CHARGE) { mode = M_WATCH; cachedMode = (Mode)-1; uiDirty = true; }
+    lastActivity = now;
+    if (brightIdx == 0) brightIdx = 4;
+    backlight(true);
+    if (mode == M_CHARGE) mode = M_WATCH;
+    cachedMode = (Mode)-1; uiDirty = true;
   }
   if (mode == M_CHARGE && !screenSleeping && chargeScreenUntil != 0 && (int32_t)(now - chargeScreenUntil) >= 0) {
     chargeScreenUntil = 0; backlight(false);
@@ -1164,7 +1175,7 @@ static void runRfToolById(int id) {
 }
 static void openAppById(int id) {
   static const Mode adest[] = {M_CALC,M_SUBNET,M_HEX,M_FLASH,M_QR,M_POMO,M_AGENDA,M_CAMERA,M_BATGRAPH,M_TOTP,M_PASSGEN,M_DICE,M_METRO,M_MORSE,M_MOON,M_NAV,M_LEDTEST,M_UNIT,M_RESIST,M_SIMON,M_BREATH};
-  if (id == 3) ledcWrite(TFT_BL, 0);
+  if (id == 3) { ledcDetach(TFT_BL); ledcAttach(TFT_BL, 5000, 8); ledcWrite(TFT_BL, 0); }
   if (id == 16) ledsPwmInit();
   if (id == 20) breathStart = 0;
   if (id == 19) { simonPhase = 0; simonLit = -1; }
@@ -1553,8 +1564,8 @@ static void render(uint32_t now) {
     char b[36], calLine[32], chgLine[24]; frame("SYS INFO");
     batDiag.charging = (digitalRead(CHRG_IN) == LOW);
     formatDiagLine(batDiag, calLine, sizeof(calLine)); formatChargeTime(chgLine, sizeof(chgLine));
-    snprintf(b, sizeof(b), "BAT: %d%% %.2fV", battPct(vbat), vbat); centre(25, 1, AMBER, b);
-    centre(41, 1, MID, calLine); centre(57, 1, BRIGHT, "FW:  DIONOS"); centre(73, 1, AMBER, chgLine);
+    snprintf(b, sizeof(b), "BAT:%d%% %.2fV %lumV", battPct(vbat), vbat, (unsigned long)battRawMv()); centre(25, 1, AMBER, b);
+    centre(41, 1, MID, calLine); centre(57, 1, BRIGHT, "FW: DIONOS v" FW_VERSION); centre(73, 1, AMBER, chgLine);
     snprintf(b, sizeof(b), "HEAP: %lu KB", (unsigned long)(ESP.getFreeHeap() / 1024)); centre(89, 1, BRIGHT, b);
     centre(105, 1, BRIGHT, String("RX:  ") + rxPackets + (bleConn ? " BLE" : " ---"));
     cachedMode = mode; uiDirty = false; return;
