@@ -1159,7 +1159,7 @@ static int daysFromCivil(int y, int m, int d) {
 static bool writeRtc(time_t epoch) {
   struct tm t; gmtime_r(&epoch, &t); Wire.beginTransmission(RTC_ADDR); Wire.write(0x02);
   Wire.write(bin2bcd(t.tm_sec) & 0x7F); Wire.write(bin2bcd(t.tm_min) & 0x7F); Wire.write(bin2bcd(t.tm_hour) & 0x3F);
-  Wire.write(bin2bcd(t.tm_mday) & 0x3F); Wire.write(bin2bcd(t.tm_wday & 0x07); Wire.write(bin2bcd(t.tm_mon + 1) & 0x1F); Wire.write(bin2bcd((t.tm_year + 1900) % 100));
+  Wire.write(bin2bcd(t.tm_mday) & 0x3F); Wire.write(t.tm_wday & 0x07); Wire.write(bin2bcd(t.tm_mon + 1) & 0x1F); Wire.write(bin2bcd((t.tm_year + 1900) % 100));
   rtcOk = Wire.endTransmission() == 0; return rtcOk;
 }
 static bool readRtc() {
