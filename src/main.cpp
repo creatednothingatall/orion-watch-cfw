@@ -1,10 +1,11 @@
-// DIONOS - Orion Watch CFW v6.0.0
-// Keeps LEDC PWM strictly on {6, 1, 4} (GPIO34 removed; GPIO4 blue enabled).
-// Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
-// Prevents M_LEDTEST / M_NAV from being hijacked by M_CHARGE re-wake; removes wakeTouch() M_CHARGE hijack.
-// Adds 1800ms hold-BTN_BACK shutdown: pulses POWEROFF HIGH for 200ms, releases to INPUT, then ESP.restart() fallback.
-// Clears ST7735 framebuffer to BG before backlight(true) to prevent white-screen flashes on cold boot.
-// Leaves POWEROFF untouched in setup() to match v5.0.5 power-rail behavior; restores battCal 4.30f (3.50f..5.00f).
+// DIONOS - Orion Watch CFW v6.0.1
+// Built directly on v5.1.5 hardware/power base:
+// - LEDC PWM strictly on {6, 1, 4}; IO45/IO33 digital probes in M_LEDTEST.
+// - 1800ms hold-BTN_BACK shutdown: POWEROFF HIGH 200ms -> INPUT -> ESP.restart() fallback.
+// - Clears ST7735 framebuffer to BG before backlight(true); forces brightIdx >= 1 on boot.
+// - Card-style UI menus, 9 RGB565 themes + complementary 60s ring accents.
+// - Elevated 3-layer skyline boot intro with sweeping spotlights & orange neon DIONOS.
+// - Non-blocking NimBLE RSSI radar scanner + 60s blue BLE/Wi-Fi connectivity glow.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <NimBLEDevice.h>
@@ -32,7 +33,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "6.0.0"
+#define FW_VERSION "6.0.1"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -60,27 +61,29 @@ static constexpr OtaConfig OTA_CFG{
   FW_VERSION
 };
 
+// ---- Base & Theme Palette (RGB565) ----
 static constexpr uint16_t BG = 0x0000, AMBER = 0xFD20, CYAN = 0x07FF, WARN = 0xF800, WHITE = 0xFFFF;
 static constexpr uint16_t PIP_ORANGE = 0xFA20, PIP_AMBER_D = 0xB2C0, BLUE_GLOW = 0x25DF;
-static uint16_t BRIGHT = 0x07E0, MID = 0x0540, DIM = 0x0200, RING_COL = PIP_ORANGE;
+static uint16_t BRIGHT = 0x07E0, MID = 0x0540, DIM = 0x0200, CARD_BG = 0x08E1, RING_COL = PIP_ORANGE;
 
 struct ThemeCfg {
   const char *name;
   uint16_t bright;
   uint16_t mid;
   uint16_t dim;
+  uint16_t cardBg;
   uint16_t ring;
 };
 static constexpr ThemeCfg THEMES[9] = {
-  {"PIP-GREEN", 0x07E0, 0x0540, 0x0200, 0xFA20},
-  {"PIP-AMBER", 0xFD20, 0xA320, 0x4980, 0x07E0},
-  {"PIP-CYAN",  0x07FF, 0x0453, 0x0209, 0xFD20},
-  {"REDLINE",   0xF800, 0x9800, 0x4000, 0x07FF},
-  {"PLASMA",    0xE81F, 0x9015, 0x4009, 0x07E0},
-  {"COBALT",    0x3C7F, 0x1E56, 0x0C2A, 0xFA20},
-  {"FROST",     0xB7FF, 0x6D9B, 0x2C6C, 0xF81F},
-  {"MATRIX",    0x3FE0, 0x1A60, 0x0920, 0xFFE0},
-  {"GHOST",     0xCE59, 0x73AE, 0x3186, 0x25DF}
+  {"PIP-GREEN", 0x3FE0, 0x1D40, 0x0A40, 0x08E1, 0xFA20}, // Pip orange ring
+  {"PIP-AMBER", 0xFD20, 0xA320, 0x4980, 0x1920, 0x3FE0}, // Phosphor green ring
+  {"PIP-CYAN",  0x07FF, 0x0453, 0x0209, 0x0124, 0xFD20}, // Amber ring
+  {"REDLINE",   0xF800, 0x9800, 0x4000, 0x1800, 0x07FF}, // Cyan ring
+  {"PLASMA",    0xE81F, 0x9015, 0x4009, 0x1805, 0x3FE0}, // Neon green ring
+  {"COBALT",    0x3C7F, 0x1E56, 0x0C2A, 0x0884, 0xFA20}, // Orange ring
+  {"FROST",     0xB7FF, 0x6D9B, 0x2C6C, 0x11C6, 0xF81F}, // Magenta ring
+  {"MATRIX",    0x07E0, 0x0440, 0x0200, 0x0080, 0xFFE0}, // Yellow ring
+  {"GHOST",     0xCE59, 0x73AE, 0x3186, 0x1082, 0x25DF}  // Electric blue ring
 };
 static int themeIdx = 0, themeCur = 0;
 
@@ -325,7 +328,7 @@ static void applyTz() { setenv("TZ", UK_TZ, 1); tzset(); }
 static void applyTheme(int idx) {
   themeIdx = constrain(idx, 0, 8);
   const ThemeCfg &tc = THEMES[themeIdx];
-  BRIGHT = tc.bright; MID = tc.mid; DIM = tc.dim; RING_COL = tc.ring;
+  BRIGHT = tc.bright; MID = tc.mid; DIM = tc.dim; CARD_BG = tc.cardBg; RING_COL = tc.ring;
   cachedMode = (Mode)-1; cachedCursor = -1; uiDirty = true;
 }
 static bool bleGlowActive(uint32_t now) {
@@ -538,56 +541,55 @@ static uint32_t canvasHash() {
 static void flushGfx() { if (gfxReady) { canvas->flush(); fbHash = canvasHash(); } }
 
 static void centre(int y, uint8_t size, uint16_t col, const String &txt) {
-  gfx->setTextWrap(false); gfx->setTextSize(size); gfx->setTextColor(col, BG);
+  gfx->setTextWrap(false); gfx->setTextSize(size); gfx->setTextColor(col);
   int16_t x1, y1; uint16_t w, h;
   gfx->getTextBounds(txt.c_str(), 0, y, &x1, &y1, &w, &h);
   gfx->setCursor(max(4, (128 - (int)w) / 2), y); gfx->print(txt);
 }
+
+// ---- v6.0.1 Card-Style Chrome Frame ----
 static void frame(const char *title) {
   gfx->fillScreen(BG);
-  gfx->drawRoundRect(1, 1, 126, 126, 5, BRIGHT);
-  gfx->drawRoundRect(3, 3, 122, 122, 4, MID);
-  gfx->fillRect(5, 5, 118, 14, DIM);
-  gfx->drawFastHLine(4, 19, 120, BRIGHT);
-  centre(8, 1, AMBER, title);
+  gfx->drawRoundRect(0, 0, 128, 128, 6, DIM);
+  gfx->fillRoundRect(3, 3, 122, 16, 4, CARD_BG);
+  gfx->drawRoundRect(3, 3, 122, 16, 4, MID);
+  gfx->fillRect(8, 6, 3, 10, RING_COL);
+  gfx->setTextWrap(false);
+  gfx->setTextSize(1);
+  gfx->setTextColor(WHITE);
+  gfx->setCursor(15, 7);
+  gfx->print(title);
 }
+
 static void drawScanProgress(const char *title, const char *status, int pct) {
   lastActivity = millis(); frame(title); centre(44, 1, AMBER, status);
   pct = constrain(pct, 0, 100);
-  gfx->drawRect(14, 66, 100, 12, MID);
-  int w = (pct * 96) / 100; if (w > 0) gfx->fillRect(16, 68, w, 8, BRIGHT);
+  gfx->drawRoundRect(14, 66, 100, 12, 4, MID);
+  int w = (pct * 96) / 100; if (w > 0) gfx->fillRoundRect(16, 68, w, 8, 3, RING_COL);
   char pb[12]; snprintf(pb, sizeof(pb), "%d%%", pct); centre(86, 1, BRIGHT, pb); flushGfx();
 }
+
 static void drawScrollbar(int total, int vis, int start) {
   if (total <= vis) return;
-  int trackTop = 23, trackH = 92;
+  int trackTop = 23, trackH = 98;
   gfx->drawFastVLine(123, trackTop, trackH, DIM);
-  int thumbH = max(10, trackH * vis / total);
+  int thumbH = max(12, trackH * vis / total);
   int thumbY = trackTop + (trackH - thumbH) * start / max(1, total - vis);
-  gfx->fillRect(122, thumbY, 3, thumbH, AMBER);
+  gfx->fillRoundRect(122, thumbY, 3, thumbH, 1, RING_COL);
 }
 
-// v6.0.0 Boot Intro: raised 3-layer skyline, dimmed windows in logo band,
-// sweeping spotlights, 1800ms laser trace, permanently orange neon-flickering DIONOS.
+// ---- v6.0.1 Boot Intro: Elevated 3-Layer Skyline, Spotlights, Permanent Orange Neon DIONOS ----
 static void playBootIntro() {
+  if (brightIdx == 0) brightIdx = 4;
   backlight(true);
-  struct Seg { uint8_t x0, y0, x1, y1; };
-  static const Seg STROKES[] = {
-    {14,49, 14,69}, {14,49, 22,49}, {22,49, 26,54}, {26,54, 26,64}, {26,64, 22,69}, {22,69, 14,69},
-    {33,49, 39,49}, {36,49, 36,69}, {33,69, 39,69},
-    {49,49, 55,49}, {55,49, 58,53}, {58,53, 58,65}, {58,65, 55,69}, {55,69, 49,69}, {49,69, 46,65}, {46,65, 46,53}, {46,53, 49,49},
-    {65,69, 65,49}, {65,49, 77,69}, {77,69, 77,49},
-    {87,49, 93,49}, {93,49, 96,53}, {96,53, 96,65}, {96,65, 93,69}, {93,69, 87,69}, {87,69, 84,65}, {84,65, 84,53}, {84,53, 87,49},
-    {114,53,111,49}, {111,49,106,49}, {106,49,103,53}, {103,53,103,57}, {103,57,113,60}, {113,60,114,65}, {114,65,111,69}, {111,69,106,69}, {106,69,103,65}
-  };
-  static const int NUM_SEGS = sizeof(STROKES) / sizeof(STROKES[0]);
-  struct Bld { uint8_t x, w, topY, layer; bool spire; };
+
+  struct Bld { uint8_t x, w, topY, layer; bool spire; bool beacon; };
   static const Bld SKY[] = {
-    {0,16,44,0,false},{14,14,32,1,true},{26,18,50,0,false},{40,15,26,2,true},
-    {53,16,40,1,false},{66,17,30,2,true},{81,15,46,0,false},{94,16,34,1,false},{108,20,42,2,true}
+    {0,16,44,0,false,false}, {14,14,32,1,true,true},  {26,18,50,0,false,false},
+    {40,15,26,2,true,false}, {53,16,40,1,false,false},{66,17,30,2,true,true},
+    {81,15,46,0,false,false},{94,16,34,1,false,false},{108,20,42,2,true,false}
   };
-  const uint32_t traceMs = 1800, holdMs = 1400, totalMs = traceMs + holdMs;
-  const int emitterX = 64, emitterY = 124;
+  const uint32_t traceMs = 1800, holdMs = 1800, totalMs = traceMs + holdMs;
   uint32_t t0 = millis();
   char verLine[32]; snprintf(verLine, sizeof(verLine), "ORION WATCH v%s", FW_VERSION);
 
@@ -595,123 +597,128 @@ static void playBootIntro() {
     uint32_t el = millis() - t0;
     gfx->fillScreen(BG);
 
-    // Sweeping rooftop spotlights (kept soft behind logo band)
+    // Soft sweeping rooftop spotlights
     float a1 = (-90.0f + sinf(el * 0.0022f) * 32.0f) * 0.0174533f;
     float a2 = (-90.0f + cosf(el * 0.0018f + 1.1f) * 34.0f) * 0.0174533f;
-    gfx->fillTriangle(21, 32, (int)(21 + cosf(a1) * 72), (int)(32 + sinf(a1) * 72), (int)(21 + cosf(a1 + 0.24f) * 72), (int)(32 + sinf(a1 + 0.24f) * 72), DIM);
-    gfx->fillTriangle(74, 30, (int)(74 + cosf(a2) * 72), (int)(30 + sinf(a2) * 72), (int)(74 + cosf(a2 + 0.24f) * 72), (int)(30 + sinf(a2 + 0.24f) * 72), DIM);
+    gfx->fillTriangle(21, 32, (int)(21 + cosf(a1) * 76), (int)(32 + sinf(a1) * 76), (int)(21 + cosf(a1 + 0.22f) * 76), (int)(32 + sinf(a1 + 0.22f) * 76), DIM);
+    gfx->fillTriangle(74, 30, (int)(74 + cosf(a2) * 76), (int)(30 + sinf(a2) * 76), (int)(74 + cosf(a2 + 0.22f) * 76), (int)(30 + sinf(a2 + 0.22f) * 76), DIM);
 
-    // Raised 3-layer skyscraper skyline (ends y=90 so bottom stays dark)
-    const int baseY = 90;
+    // Raised 3-layer skyscraper skyline (base y=88 keeps bottom pure black for subtitle)
+    const int baseY = 88;
     for (size_t i = 0; i < sizeof(SKY) / sizeof(SKY[0]); i++) {
       const Bld &b = SKY[i];
       uint16_t fillC = (b.layer == 0) ? 0x0841 : (b.layer == 1) ? 0x10A2 : 0x18E3;
       gfx->fillRect(b.x, b.topY, b.w, baseY - b.topY, fillC);
-      if (b.spire) gfx->drawFastVLine(b.x + b.w / 2, b.topY - 12, 12, DIM);
+      if (b.w >= 15) gfx->fillRect(b.x + 2, b.topY - 4, b.w - 4, 4, fillC);
+      if (b.spire) {
+        int cx = b.x + b.w / 2;
+        gfx->drawFastVLine(cx, b.topY - 12, 12, DIM);
+        if (b.beacon && ((el / 400) % 2 == 0)) gfx->fillCircle(cx, b.topY - 13, 1, WARN);
+      }
+      // Dimmed micro-windows inside logo band (y=40..72) to eliminate clash
       for (int wy = b.topY + 4; wy < baseY - 5; wy += 6) {
         bool inBand = (wy >= 40 && wy <= 72);
         for (int wx = b.x + 3; wx < b.x + b.w - 3; wx += 4) {
           uint32_t h = (uint32_t)(wx * 31 + wy * 17 + b.layer * 7);
           if (!inBand && (h % 5) == 0) gfx->drawPixel(wx, wy, MID);
-          else if (inBand && (h % 19) == 0) gfx->drawPixel(wx, wy, DIM);
+          else if (inBand && (h % 19) == 0) gfx->drawPixel(wx, wy, 0x0841);
         }
       }
     }
 
-    // Dark scrim behind DIONOS wordmark
-    gfx->fillRect(10, 44, 108, 28, BG);
+    // Solid dark scrim behind DIONOS for crisp readability
+    gfx->fillRoundRect(10, 44, 108, 28, 4, BG);
 
     uint16_t neonCol = PIP_ORANGE;
     if (el < traceMs) {
-      float f = (float)el / (float)traceMs * NUM_SEGS;
-      int done = (int)f; float frac = f - done;
-      for (int i = 0; i < done && i < NUM_SEGS; i++) {
-        gfx->drawLine(STROKES[i].x0 + 1, STROKES[i].y0 + 1, STROKES[i].x1 + 1, STROKES[i].y1 + 1, PIP_AMBER_D);
-        gfx->drawLine(STROKES[i].x0, STROKES[i].y0, STROKES[i].x1, STROKES[i].y1, PIP_ORANGE);
-      }
-      if (done < NUM_SEGS) {
-        const Seg &s = STROKES[done];
-        int tx = s.x0 + (int)((s.x1 - s.x0) * frac), ty = s.y0 + (int)((s.y1 - s.y0) * frac);
-        gfx->drawLine(s.x0, s.y0, tx, ty, PIP_ORANGE);
-        gfx->drawLine(emitterX, emitterY, tx, ty, AMBER);
-        gfx->fillCircle(tx, ty, 2, WHITE);
+      float prog = (float)el / (float)traceMs;
+      int revealW = (int)(prog * 100.0f);
+      gfx->setTextWrap(false);
+      gfx->setTextSize(2);
+      gfx->setTextColor(PIP_ORANGE);
+      gfx->setCursor(28, 50);
+      gfx->print("DIONOS");
+      if (revealW < 100) {
+        int cutX = 20 + revealW;
+        gfx->fillRect(cutX, 46, 118 - cutX, 24, BG);
+        gfx->drawFastVLine(cutX, 47, 22, WHITE);
       }
     } else {
       uint32_t he = el - traceMs;
       if ((he % 970) < 45) neonCol = PIP_AMBER_D;
       else if ((he % 1610) < 35) neonCol = WHITE;
       else neonCol = ((he / 90) % 2) ? PIP_ORANGE : AMBER;
-      for (int i = 0; i < NUM_SEGS; i++) {
-        gfx->drawLine(STROKES[i].x0 - 1, STROKES[i].y0, STROKES[i].x1 - 1, STROKES[i].y1, BG);
-        gfx->drawLine(STROKES[i].x0 + 1, STROKES[i].y0, STROKES[i].x1 + 1, STROKES[i].y1, BG);
-        gfx->drawLine(STROKES[i].x0, STROKES[i].y0 - 1, STROKES[i].x1, STROKES[i].y1 - 1, BG);
-        gfx->drawLine(STROKES[i].x0, STROKES[i].y0 + 1, STROKES[i].x1, STROKES[i].y1 + 1, BG);
-        gfx->drawLine(STROKES[i].x0, STROKES[i].y0, STROKES[i].x1, STROKES[i].y1, neonCol);
+      gfx->setTextWrap(false);
+      gfx->setTextSize(2);
+      gfx->setTextColor(BG);
+      for (int dx = -1; dx <= 1; dx++) {
+        for (int dy = -1; dy <= 1; dy++) {
+          if (dx || dy) { gfx->setCursor(28 + dx, 50 + dy); gfx->print("DIONOS"); }
+        }
       }
-      gfx->drawFastHLine(16, 76, 96, PIP_AMBER_D);
+      gfx->setTextColor(neonCol);
+      gfx->setCursor(28, 50);
+      gfx->print("DIONOS");
+      gfx->drawFastHLine(16, 76, 96, PIP_ORANGE);
     }
 
-    // Dark bottom fade for crisp readability
-    gfx->fillRect(0, 96, 128, 32, BG);
+    // Pure black bottom strip for ORION WATCH v6.0.1
+    gfx->fillRect(0, 92, 128, 36, BG);
     centre(104, 1, AMBER, verLine);
-    flushGfx(); delay(35);
+    flushGfx();
+    delay(35);
   }
 }
 
+// ---- v6.0.1 Card-Style Menu Row ----
 static void menuRow(int y, int h, uint16_t col, const String &txt, bool sel) {
-  uint16_t bg = sel ? DIM : BG;
-  gfx->fillRect(6, y - 2, 114, h, bg);
+  int cardY = y - 2;
+  int cardH = max(h, 13);
   if (sel) {
-    gfx->drawFastVLine(6, y - 2, h, AMBER); gfx->drawFastHLine(6, y - 2, 5, AMBER); gfx->drawFastHLine(6, y - 2 + h - 1, 5, AMBER);
-    gfx->setTextSize(1); gfx->setTextColor(AMBER, bg); gfx->setCursor(10, y); gfx->print(">");
+    gfx->fillRoundRect(5, cardY, 115, cardH, 3, CARD_BG);
+    gfx->drawRoundRect(5, cardY, 115, cardH, 3, RING_COL);
+    gfx->fillRect(7, cardY + 2, 3, cardH - 4, RING_COL);
+  } else {
+    gfx->fillRoundRect(5, cardY, 115, cardH, 3, 0x0841);
+    gfx->drawRoundRect(5, cardY, 115, cardH, 3, DIM);
   }
-  gfx->setTextSize(1); gfx->setTextColor(col, bg);
-  int16_t x1, y1; uint16_t w, th;
-  gfx->getTextBounds(txt.c_str(), 0, y, &x1, &y1, &w, &th);
-  gfx->setCursor(max(18, (128 - (int)w) / 2), y); gfx->print(txt);
+  gfx->setTextWrap(false);
+  gfx->setTextSize(1);
+  gfx->setTextColor(sel ? WHITE : col);
+  gfx->setCursor(14, cardY + (cardH - 8) / 2);
+  gfx->print(txt);
 }
+
 static void drawList(const char *title, const char *const *items, int n, int cursor, int y0, int step, const char *, const char *) {
   bool entering = cachedMode != mode;
-  auto row = [&](int i) { menuRow(y0 + i * step, step - 1, i == cursor ? AMBER : BRIGHT, String(items[i]), i == cursor); };
-  if (entering) { frame(title); for (int i = 0; i < n; i++) row(i); }
-  else if (cursor != cachedCursor) { if (cachedCursor >= 0) row(cachedCursor); row(cursor); }
-  cachedCursor = cursor; cachedMode = mode; uiDirty = false;
+  int vis = min(n, 6);
+  int start = constrain(cursor - 2, 0, max(0, n - vis));
+  static int lastStart = -1;
+  if (entering) { frame(title); lastStart = -1; cachedCursor = -1; }
+  if (entering || start != lastStart || cursor != cachedCursor) {
+    gfx->fillRect(4, 21, 118, 102, BG);
+    for (int i = 0; i < vis; i++) {
+      int idx = start + i;
+      menuRow(24 + i * 16, 14, idx == cursor ? AMBER : BRIGHT, String(items[idx]), idx == cursor);
+    }
+    drawScrollbar(n, vis, start);
+    lastStart = start; cachedCursor = cursor;
+  }
+  (void)y0; (void)step;
+  cachedMode = mode; uiDirty = false;
 }
+
 static void rainHud(int y, float v) {
-  gfx->fillRect(6, y - 4, 116, 26, BG);
-  bool stale = wxAt && millis() - wxAt > 35UL * 60000UL;
-  String c = wxCond; c.toLowerCase(); bool has = wxTempC != 999;
-  uint16_t main = !has ? DIM : stale ? MID : BRIGHT;
-  auto cloud = [&](uint16_t col) {
-    gfx->fillCircle(28, y + 6, 6, col); gfx->fillCircle(37, y + 3, 8, col);
-    gfx->fillCircle(46, y + 6, 6, col); gfx->fillRect(22, y + 6, 30, 6, col);
-  };
-  if (has && (c.indexOf("clear") >= 0 || c.indexOf("sun") >= 0)) {
-    gfx->fillCircle(37, y + 8, 7, AMBER);
-    for (int i = 0; i < 8; i++) { float a = i * 0.785f + animPhase * 0.22f; gfx->drawLine(37 + cosf(a) * 10, y + 8 + sinf(a) * 10, 37 + cosf(a) * 13, y + 8 + sinf(a) * 13, AMBER); }
-  } else {
-    cloud(main);
-    if (has && (c.indexOf("rain") >= 0 || c.indexOf("drizzle") >= 0 || c.indexOf("shower") >= 0))
-      for (int i = 0; i < 4; i++) { int dropY = y + 14 + ((int)(animPhase * 2.4f) + i * 2) % 5; gfx->drawLine(25 + i * 8, dropY, 22 + i * 8, dropY + 4, BRIGHT); }
-  }
+  gfx->fillRect(16, y - 2, 96, 14, BG);
+  bool has = wxTempC != 999;
   (void)v;
+  gfx->setTextWrap(false); gfx->setTextSize(1);
   if (has) {
-    char numBuf[12]; snprintf(numBuf, sizeof(numBuf), "%d", wxTempC);
-    gfx->setTextWrap(false); gfx->setTextSize(2); gfx->setTextColor(AMBER, BG);
-    gfx->setCursor(62, y); gfx->print(numBuf);
-    int16_t x1, y1; uint16_t nw, nh;
-    gfx->getTextBounds(numBuf, 62, y, &x1, &y1, &nw, &nh);
-    int degX = 62 + (int)nw + 4;
-    gfx->drawCircle(degX, y + 2, 2, AMBER);
-    gfx->setCursor(degX + 5, y + 2); gfx->setTextSize(1); gfx->print("c");
+    char b[20]; snprintf(b, sizeof(b), "%dC %s", wxTempC, wxCond.substring(0, 8).c_str());
+    centre(y, 1, AMBER, b);
   } else {
-    gfx->setTextWrap(false); gfx->setTextSize(2); gfx->setTextColor(AMBER, BG);
-    gfx->setCursor(62, y); gfx->print("--");
-    gfx->drawCircle(90, y + 2, 2, AMBER);
-    gfx->setCursor(95, y + 2); gfx->setTextSize(1); gfx->print("c");
+    centre(y, 1, MID, "--C  NO WX");
   }
-  if (wxHum >= 0) { char hb[16]; snprintf(hb, sizeof(hb), "HUM:%d%%", wxHum); gfx->setTextSize(1); gfx->setTextColor(MID, BG); gfx->setCursor(62, y + 16); gfx->print(hb); }
-  else if (!isJunkWxLoc(wxLoc)) { gfx->setTextSize(1); gfx->setTextColor(MID, BG); gfx->setCursor(62, y + 16); gfx->print(wxLoc.substring(0, 9)); }
 }
 
 static void updateChargeTimer(uint32_t now, float vbat) {
@@ -804,7 +811,7 @@ static void loadPrefs() {
   alarmOn = prefs.getBool("alm_en", false); alarmH = prefs.getInt("alm_h", 7); alarmM = prefs.getInt("alm_m", 0);
   timerSetMin = prefs.getInt("tmr_m", 5); vibStr = prefs.getInt("vstr", 1);
   prefs.end();
-  brightIdx = constrain(brightIdx, 0, 4); ledBright = constrain(ledBright, 0, 2); vibStr = constrain(vibStr, 0, 2);
+  brightIdx = constrain(brightIdx, 1, 4); ledBright = constrain(ledBright, 0, 2); vibStr = constrain(vibStr, 0, 2);
   autoOffIdx = constrain(autoOffIdx, 0, 3); appSleepIdx = constrain(appSleepIdx, 0, 3);
   alarmH = constrain(alarmH, 0, 23); alarmM = constrain(alarmM, 0, 59); timerSetMin = constrain(timerSetMin, 1, 180);
   timerRemain = (uint32_t)timerSetMin * 60000UL;
@@ -872,10 +879,10 @@ static bool confirmUpdatePrompt(const String &curVer, const String &newVer) {
   while (true) {
     frame("OTA CHECK");
     centre(28, 1, MID, "CUR: v" + curVer); centre(44, 1, AMBER, "NEW: v" + newVer); centre(62, 1, BRIGHT, "UPDATE NOW?");
-    gfx->fillRect(16, 80, 42, 20, yes ? DIM : BG); gfx->drawRect(16, 80, 42, 20, yes ? BRIGHT : MID);
-    gfx->setTextSize(1); gfx->setTextColor(yes ? BRIGHT : MID, yes ? DIM : BG); gfx->setCursor(28, 86); gfx->print("YES");
-    gfx->fillRect(70, 80, 42, 20, !yes ? DIM : BG); gfx->drawRect(70, 80, 42, 20, !yes ? WARN : MID);
-    gfx->setTextColor(!yes ? WARN : MID, !yes ? DIM : BG); gfx->setCursor(85, 86); gfx->print("NO");
+    gfx->fillRoundRect(16, 80, 42, 20, 4, yes ? CARD_BG : BG); gfx->drawRoundRect(16, 80, 42, 20, 4, yes ? RING_COL : MID);
+    gfx->setTextSize(1); gfx->setTextColor(yes ? WHITE : MID); gfx->setCursor(28, 86); gfx->print("YES");
+    gfx->fillRoundRect(70, 80, 42, 20, 4, !yes ? CARD_BG : BG); gfx->drawRoundRect(70, 80, 42, 20, 4, !yes ? WARN : MID);
+    gfx->setTextColor(!yes ? WARN : MID); gfx->setCursor(85, 86); gfx->print("NO");
     centre(114, 1, MID, "L/R:SEL CLK:OK"); flushGfx();
     if (btnEdgePin(LEVER_L) || btnEdgePin(LEVER_R)) { yes = !yes; pulseVibro(20); }
     if (btnEdgePin(LEVER_PUSH)) { pulseVibro(30); return yes; }
@@ -902,7 +909,7 @@ static void runGitHubOta() {
     int pct = total > 0 ? (cur * 100) / total : 0; if (pct == lastPct) return; lastPct = pct;
     frame("OTA DOWNLOAD"); centre(32, 1, AMBER, "v" + curVer + " -> v" + newVer);
     char pb[12]; snprintf(pb, sizeof(pb), "%d%%", pct); centre(52, 2, BRIGHT, pb);
-    gfx->drawRect(14, 84, 100, 12, MID); gfx->fillRect(15, 85, constrain(pct, 0, 98), 10, BRIGHT); flushGfx();
+    gfx->drawRoundRect(14, 84, 100, 12, 4, MID); gfx->fillRoundRect(15, 85, constrain(pct, 0, 98), 10, 3, RING_COL); flushGfx();
   });
   t_httpUpdate_return ret = httpUpdate.update(client, OTA_CFG.binUrl);
   radioOff(); frame("GITHUB OTA");
@@ -919,10 +926,10 @@ static void runHardReset() {
     frame("HARD RESET"); centre(26, 1, WARN, "WIPE ALL DATA?"); centre(42, 1, MID, "DEFAULTS & WIFI");
     if (!unlocked) { char cb[20]; snprintf(cb, sizeof(cb), "WAIT %dS...", remain); centre(64, 2, AMBER, cb); centre(108, 1, DIM, "CONTROLS LOCKED"); }
     else {
-      gfx->fillRect(16, 68, 42, 20, yes ? DIM : BG); gfx->drawRect(16, 68, 42, 20, yes ? WARN : MID);
-      gfx->setTextSize(1); gfx->setTextColor(yes ? WARN : MID, yes ? DIM : BG); gfx->setCursor(28, 74); gfx->print("YES");
-      gfx->fillRect(70, 68, 42, 20, !yes ? DIM : BG); gfx->drawRect(70, 68, 42, 20, !yes ? BRIGHT : MID);
-      gfx->setTextColor(!yes ? BRIGHT : MID, !yes ? DIM : BG); gfx->setCursor(85, 74); gfx->print("NO");
+      gfx->fillRoundRect(16, 68, 42, 20, 4, yes ? CARD_BG : BG); gfx->drawRoundRect(16, 68, 42, 20, 4, yes ? WARN : MID);
+      gfx->setTextSize(1); gfx->setTextColor(yes ? WARN : MID); gfx->setCursor(28, 74); gfx->print("YES");
+      gfx->fillRoundRect(70, 68, 42, 20, 4, !yes ? CARD_BG : BG); gfx->drawRoundRect(70, 68, 42, 20, 4, !yes ? RING_COL : MID);
+      gfx->setTextColor(!yes ? WHITE : MID); gfx->setCursor(85, 74); gfx->print("NO");
       centre(108, 1, MID, "L/R:SEL CLK:OK");
     }
     flushGfx();
@@ -1417,7 +1424,6 @@ static void statIcons(uint32_t now) {
   if (alarmOn) list[n++] = {2, AMBER}; if (timerRun) list[n++] = {3, CYAN}; if (vibOn) list[n++] = {4, AMBER};
   if (digitalRead(CHRG_IN) == LOW) list[n++] = {5, RING_COL}; if (musPlaying) list[n++] = {6, CYAN};
 
-  // Lowered cleanly inside the upper arc (y=23) so they never overlap the r=56 ring
   gfx->fillRect(24, 17, 80, 12, BG);
   int x0 = 64 - ((n - 1) * 11) / 2;
   for (int i = 0; i < n; i++) {
@@ -1437,10 +1443,12 @@ static void drawRing60(struct tm *t, uint32_t now) {
   int sec = (t && t->tm_year >= 70) ? t->tm_sec : (int)((now / 1000) % 60);
   const int cx = 64, cy = 64, r = 56;
   gfx->drawCircle(cx, cy, r, DIM);
-  for (int i = 0; i <= sec; i++) {
-    float a = (i * 6.0f - 90.0f) * 0.0174533f;
+  for (int i = 0; i <= sec * 3; i++) {
+    float a = (i * 2.0f - 90.0f) * 0.0174533f;
     int x = cx + (int)lroundf(cosf(a) * r), y = cy + (int)lroundf(sinf(a) * r);
-    gfx->fillCircle(x, y, 1, RING_COL);
+    gfx->drawPixel(x, y, RING_COL);
+    gfx->drawPixel(x + 1, y, RING_COL);
+    gfx->drawPixel(x, y + 1, RING_COL);
   }
 }
 static void lowerMeters(int pct, uint32_t now) {
@@ -1449,16 +1457,18 @@ static void lowerMeters(int pct, uint32_t now) {
   uint32_t freeKb = ESP.getFreeHeap() / 1024;
   int ramPct = (int)constrain((freeKb * 100UL) / 180UL, 5, 100);
   (void)now;
-  gfx->fillRect(28, 92, 72, 16, BG);
-  gfx->drawRect(28, 93, 33, 12, MID);
-  int bw = constrain((pct * 31) / 100, pct > 0 ? 1 : 0, 31);
-  if (bw) gfx->fillRect(29, 94, bw, 10, DIM);
-  gfx->setTextSize(1); gfx->setTextColor(batCol, BG); gfx->setCursor(31, 95); gfx->print(pct); gfx->print("%");
+  gfx->fillRect(26, 92, 76, 15, BG);
+  gfx->fillRoundRect(27, 93, 34, 12, 3, CARD_BG);
+  gfx->drawRoundRect(27, 93, 34, 12, 3, MID);
+  int bw = constrain((pct * 30) / 100, pct > 0 ? 2 : 0, 30);
+  if (bw) gfx->fillRoundRect(29, 95, bw, 8, 2, DIM);
+  gfx->setTextSize(1); gfx->setTextColor(batCol); gfx->setCursor(31, 95); gfx->print(pct); gfx->print("%");
 
-  gfx->drawRect(67, 93, 33, 12, MID);
-  int rw = constrain((ramPct * 31) / 100, 1, 31);
-  gfx->fillRect(68, 94, rw, 10, DIM);
-  gfx->setTextColor(RING_COL, BG); gfx->setCursor(70, 95); gfx->print("R"); gfx->print(ramPct);
+  gfx->fillRoundRect(67, 93, 34, 12, 3, CARD_BG);
+  gfx->drawRoundRect(67, 93, 34, 12, 3, MID);
+  int rw = constrain((ramPct * 30) / 100, 2, 30);
+  gfx->fillRoundRect(69, 95, rw, 8, 2, DIM);
+  gfx->setTextColor(RING_COL); gfx->setCursor(71, 95); gfx->print("R"); gfx->print(ramPct);
 }
 static void drawWatch(struct tm *t, float vbat, uint32_t now) {
   static int lastSec = -1, lastMin = -1, lastPct = -1, lastIconKey = -1; static uint32_t lastAnim = 0;
@@ -1486,9 +1496,9 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
     char hb[4], mb[4]; snprintf(hb, sizeof(hb), "%02d", hr); snprintf(mb, sizeof(mb), "%02d", mn);
     gfx->fillRect(22, 33, 84, 24, BG);
     gfx->setTextWrap(false); gfx->setTextSize(3);
-    gfx->setTextColor(BRIGHT, BG); gfx->setCursor(25, 35); gfx->print(hb);
-    gfx->setTextColor(RING_COL, BG); gfx->setCursor(60, 35); gfx->print(":");
-    gfx->setTextColor(BRIGHT, BG); gfx->setCursor(74, 35); gfx->print(mb);
+    gfx->setTextColor(WHITE); gfx->setCursor(25, 35); gfx->print(hb);
+    gfx->setTextColor(RING_COL); gfx->setCursor(60, 35); gfx->print(":");
+    gfx->setTextColor(WHITE); gfx->setCursor(74, 35); gfx->print(mb);
 
     int wday = (t && t->tm_year >= 70) ? (t->tm_wday % 7) : 0;
     int mday = (t && t->tm_year >= 70) ? t->tm_mday : 1;
@@ -1498,11 +1508,11 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
     snprintf(d1, sizeof(d1), "%s %02d", DAYS[wday], mday);
     snprintf(d2, sizeof(d2), "%s %04d", MONTHS[mon], yr);
     gfx->fillRect(30, 60, 68, 18, BG);
-    centre(60, 1, AMBER, d1);
+    centre(60, 1, BRIGHT, d1);
     centre(70, 1, MID, d2);
     if (t) lastMin = t->tm_min;
   }
-  if (full || now - lastAnim >= 220) { animPhase += 0.35f; rainHud(79, vbat); lastAnim = now; }
+  if (full || now - lastAnim >= 220) { animPhase += 0.35f; rainHud(81, vbat); lastAnim = now; }
   if (full || pct != lastPct || iconKey != lastIconKey) { lowerMeters(pct, now); lastPct = pct; }
   cachedMode = M_WATCH; cachedVolts = vbat; uiDirty = false;
 }
@@ -1516,7 +1526,7 @@ static void drawRadar() {
   gfx->drawLine(cx, cy, cx + cosf(radarAngle) * R, cy + sinf(radarAngle) * R, BRIGHT);
   radarAngle = fmodf(radarAngle + 0.35f, 6.28318f);
   char cb[20]; snprintf(cb, sizeof(cb), "DEV:%d", (int)scans.size());
-  gfx->setTextSize(1); gfx->setTextColor(bleGlowActive(millis()) ? BLUE_GLOW : AMBER, BG); gfx->setCursor(8, 112); gfx->print(cb);
+  gfx->setTextSize(1); gfx->setTextColor(bleGlowActive(millis()) ? BLUE_GLOW : AMBER); gfx->setCursor(8, 112); gfx->print(cb);
 }
 
 static void render(uint32_t now) {
@@ -1531,22 +1541,22 @@ static void render(uint32_t now) {
     centre(98, 1, MID, pb); cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_WATCH) { drawWatch(t, vbat, now); return; }
-  if (mode == M_MENU)  { drawList("MENU", MENU, countOf(MENU), menuCur, 22, 11, "> ", " <"); drawScrollbar(countOf(MENU), 9, 0); return; }
-  if (mode == M_CLOCKS){ drawList("CLOCKS", CLOCKS, countOf(CLOCKS), clockCur, 36, 22, "> ", " <"); return; }
-  if (mode == M_REPLY) { drawList(alertReply ? "REPLY" : "DISMISS ONLY", REPLIES, countOf(REPLIES), replyCur, 30, 15, "> ", " <"); return; }
+  if (mode == M_MENU)  { drawList("MENU", MENU, countOf(MENU), menuCur, 24, 16, "", ""); return; }
+  if (mode == M_CLOCKS){ drawList("CLOCKS", CLOCKS, countOf(CLOCKS), clockCur, 24, 16, "", ""); return; }
+  if (mode == M_REPLY) { drawList(alertReply ? "REPLY" : "DISMISS ONLY", REPLIES, countOf(REPLIES), replyCur, 24, 16, "", ""); return; }
 
   if (mode == M_THEMES) {
-    const int total = 9, vis = 7, start = constrain(themeCur - 3, 0, total - vis);
+    const int total = 9, vis = 6, start = constrain(themeCur - 2, 0, total - vis);
     bool entering = cachedMode != mode;
     if (entering) { frame("THEMES (9)"); cachedCursor = -1; }
     if (entering || themeCur != cachedCursor) {
-      gfx->fillRect(5, 21, 118, 100, BG);
+      gfx->fillRect(4, 21, 118, 102, BG);
       for (int r = 0; r < vis; r++) {
         int idx = start + r;
-        int y = 25 + r * 13;
-        menuRow(y, 11, idx == themeIdx ? RING_COL : (idx == themeCur ? AMBER : BRIGHT), String(THEMES[idx].name), idx == themeCur);
-        gfx->fillRect(104, y + 1, 6, 7, THEMES[idx].bright);
-        gfx->fillRect(111, y + 1, 6, 7, THEMES[idx].ring);
+        int y = 24 + r * 16;
+        menuRow(y, 14, idx == themeIdx ? RING_COL : BRIGHT, String(THEMES[idx].name), idx == themeCur);
+        gfx->fillCircle(104, y + 5, 3, THEMES[idx].bright);
+        gfx->fillCircle(112, y + 5, 3, THEMES[idx].ring);
       }
       drawScrollbar(total, vis, start);
       cachedCursor = themeCur; cachedMode = mode;
@@ -1555,15 +1565,11 @@ static void render(uint32_t now) {
   }
 
   if (mode == M_APP_CAT) {
-    drawList("APPS", APP_CATS, 4, appCatCur, 28, 20, "> ", " <");
-    gfx->fillRect(8, 108, 112, 14, BG);
-    centre(111, 1, MID, APP_CAT_DESC[appCatCur]);
+    drawList("APPS", APP_CATS, 4, appCatCur, 24, 16, "", "");
     return;
   }
   if (mode == M_RF_CAT) {
-    drawList("RF TOOLS", RF_CATS, 4, rfCatCur, 28, 20, "> ", " <");
-    gfx->fillRect(8, 108, 112, 14, BG);
-    centre(111, 1, MID, RF_CAT_DESC[rfCatCur]);
+    drawList("RF TOOLS", RF_CATS, 4, rfCatCur, 24, 16, "", "");
     return;
   }
 
@@ -1593,13 +1599,17 @@ static void render(uint32_t now) {
     if (cachedMode != M_APPS) { appHoverSince = now; appHoverCur = appCur; appDescActive = false; cachedCursor = -1; }
     else if (appCur != appHoverCur) { appHoverCur = appCur; appHoverSince = now; if (appDescActive) appDescActive = false; }
     if (now - appHoverSince < 2000) {
-      static int lastStart = -1; int vis = 9, start = constrain(appCatIdx - 4, 0, max(0, total - vis));
-      auto drawRow = [&](int i) { int id = APP_CAT_ITEMS[appCatCur][i]; menuRow(23 + (i - start) * 11, 10, i == appCatIdx ? AMBER : BRIGHT, String(APPS[id]), i == appCatIdx); };
-      if (cachedMode != mode) { frame(APP_CATS[appCatCur]); lastStart = -1; cachedCursor = -1; wasDesc = false; }
-      if (wasDesc) { gfx->fillRect(5, 21, 118, 100, BG); lastStart = -1; cachedCursor = -1; }
-      if (start != lastStart) { gfx->fillRect(5, 21, 118, 100, BG); for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i); lastStart = start; cachedCursor = appCatIdx; }
-      else if (appCatIdx != cachedCursor) { if (cachedCursor >= start && cachedCursor < start + vis) drawRow(cachedCursor); drawRow(appCatIdx); cachedCursor = appCatIdx; }
-      drawScrollbar(total, vis, start); cachedMode = mode; uiDirty = false; return;
+      static int lastStart = -1; int vis = 6, start = constrain(appCatIdx - 2, 0, max(0, total - vis));
+      if (cachedMode != mode || wasDesc || start != lastStart || appCatIdx != cachedCursor) {
+        frame(APP_CATS[appCatCur]);
+        for (int i = 0; i < vis && start + i < total; i++) {
+          int idx = start + i;
+          menuRow(24 + i * 16, 14, idx == appCatIdx ? AMBER : BRIGHT, String(APPS[APP_CAT_ITEMS[appCatCur][idx]]), idx == appCatIdx);
+        }
+        drawScrollbar(total, vis, start);
+        lastStart = start; cachedCursor = appCatIdx;
+      }
+      cachedMode = mode; uiDirty = false; return;
     }
     appDescActive = true; frame(APPS[appCur]); wrapText(30, 6, BRIGHT, APP_DESC[appCur]); centre(112, 1, MID, "L/R:MOVE CLK:OPEN"); cachedMode = mode; uiDirty = false; return;
   }
@@ -1613,16 +1623,16 @@ static void render(uint32_t now) {
       "OTA UPDATE", "HARD RESET", "REBOOT WATCH", "SLEEP NOW"
     };
     uint32_t key = (autoNtp ? 1U : 0U) | (vibOn ? 2U : 0U) | ((uint32_t)autoOffIdx << 4) | ((uint32_t)appSleepIdx << 6) | ((uint32_t)themeIdx << 12) | ((uint32_t)vibStr << 20) | ((uint32_t)brightIdx << 24) | ((uint32_t)ledBright << 28);
-    static int lastStart = -1; const int total = 14, vis = 7; int start = constrain(optCur - 3, 0, total - vis);
+    static int lastStart = -1; const int total = 14, vis = 6; int start = constrain(optCur - 2, 0, total - vis);
     bool entering = cachedMode != mode;
-    if (entering) { frame("OPTIONS"); lastStart = -1; cachedCursor = -1; }
-    if (entering || key != cachedStateKey || start != lastStart) {
-      gfx->fillRect(5, 21, 118, 100, BG);
-      for (int r = 0; r < vis; r++) { int idx = start + r; menuRow(25 + r * 13, 11, idx == 13 ? WARN : idx == optCur ? AMBER : BRIGHT, lines[idx], idx == optCur); }
-      drawScrollbar(total, vis, start); lastStart = start; cachedCursor = optCur; cachedStateKey = key;
-    } else if (optCur != cachedCursor) {
-      if (cachedCursor >= start && cachedCursor < start + vis) menuRow(25 + (cachedCursor - start) * 13, 11, cachedCursor == 13 ? WARN : BRIGHT, lines[cachedCursor], false);
-      menuRow(25 + (optCur - start) * 13, 11, optCur == 13 ? WARN : AMBER, lines[optCur], true); cachedCursor = optCur;
+    if (entering || key != cachedStateKey || start != lastStart || optCur != cachedCursor) {
+      frame("OPTIONS");
+      for (int r = 0; r < vis; r++) {
+        int idx = start + r;
+        menuRow(24 + r * 16, 14, idx == 13 ? WARN : idx == optCur ? AMBER : BRIGHT, lines[idx], idx == optCur);
+      }
+      drawScrollbar(total, vis, start);
+      lastStart = start; cachedCursor = optCur; cachedStateKey = key;
     }
     cachedMode = mode; uiDirty = false; return;
   }
@@ -1647,13 +1657,17 @@ static void render(uint32_t now) {
     if (cachedMode != M_RF_MENU) { rfHoverSince = now; rfHoverCur = rfCur; rfDescScroll = -1; rfDescActive = false; cachedCursor = -1; }
     else if (rfCur != rfHoverCur) { rfHoverCur = rfCur; rfHoverSince = now; rfDescScroll = -1; if (rfDescActive) rfDescActive = false; }
     if (now - rfHoverSince < 2000) {
-      static int lastStart = -1; int vis = 9, start = constrain(rfCatIdx - 4, 0, max(0, total - vis));
-      auto drawRow = [&](int i) { int id = RF_CAT_ITEMS[rfCatCur][i]; menuRow(23 + (i - start) * 11, 10, i == rfCatIdx ? AMBER : BRIGHT, String(RF[id]), i == rfCatIdx); };
-      if (cachedMode != mode) { frame(RF_CATS[rfCatCur]); lastStart = -1; cachedCursor = -1; wasDesc = false; }
-      if (wasDesc) { gfx->fillRect(5, 21, 118, 100, BG); lastStart = -1; cachedCursor = -1; }
-      if (start != lastStart) { gfx->fillRect(5, 21, 118, 100, BG); for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i); lastStart = start; cachedCursor = rfCatIdx; }
-      else if (rfCatIdx != cachedCursor) { if (cachedCursor >= start && cachedCursor < start + vis) drawRow(cachedCursor); drawRow(rfCatIdx); cachedCursor = rfCatIdx; }
-      drawScrollbar(total, vis, start); cachedMode = mode; uiDirty = false; return;
+      static int lastStart = -1; int vis = 6, start = constrain(rfCatIdx - 2, 0, max(0, total - vis));
+      if (cachedMode != mode || wasDesc || start != lastStart || rfCatIdx != cachedCursor) {
+        frame(RF_CATS[rfCatCur]);
+        for (int i = 0; i < vis && start + i < total; i++) {
+          int idx = start + i;
+          menuRow(24 + i * 16, 14, idx == rfCatIdx ? AMBER : BRIGHT, String(RF[RF_CAT_ITEMS[rfCatCur][idx]]), idx == rfCatIdx);
+        }
+        drawScrollbar(total, vis, start);
+        lastStart = start; cachedCursor = rfCatIdx;
+      }
+      cachedMode = mode; uiDirty = false; return;
     }
     rfDescActive = true; frame(RF[rfCur]); wrapText(30, 6, BRIGHT, RF_DESC[rfCur % countOf(RF_DESC)]); centre(112, 1, MID, "L/R:MOVE CLK:RUN"); cachedMode = mode; uiDirty = false; return;
   }
@@ -1664,7 +1678,7 @@ static void render(uint32_t now) {
   }
   if (mode == M_CALC) {
     frame("CALC"); centre(24, 1, BRIGHT, calcExpr.length() ? calcExpr.substring(max(0, (int)calcExpr.length() - 18)) : "0"); centre(36, 1, AMBER, calcResult.length() ? String("= ") + calcResult : " ");
-    for (int i = 0; i < 19; i++) { int cx = 8 + (i % 4) * 29, cy = 50 + (i / 4) * 14, cw = (i == 18) ? 56 : 27; bool sel = i == calcCur; gfx->fillRect(cx, cy, cw, 12, sel ? DIM : BG); gfx->drawRect(cx, cy, cw, 12, sel ? AMBER : MID); gfx->setTextSize(1); gfx->setTextColor(sel ? AMBER : BRIGHT, sel ? DIM : BG); gfx->setCursor(cx + cw / 2 - 3, cy + 2); gfx->print(CALC_KEYS[i]); }
+    for (int i = 0; i < 19; i++) { int cx = 8 + (i % 4) * 29, cy = 50 + (i / 4) * 14, cw = (i == 18) ? 56 : 27; bool sel = i == calcCur; gfx->fillRoundRect(cx, cy, cw, 12, 2, sel ? CARD_BG : BG); gfx->drawRoundRect(cx, cy, cw, 12, 2, sel ? RING_COL : MID); gfx->setTextSize(1); gfx->setTextColor(sel ? WHITE : BRIGHT); gfx->setCursor(cx + cw / 2 - 3, cy + 2); gfx->print(CALC_KEYS[i]); }
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_QR) {
@@ -1718,8 +1732,8 @@ static void render(uint32_t now) {
     cachedMode = mode; uiDirty = false; return;
   }
   if (mode == M_TIME) { frame("TIME SYNC"); centre(36, 1, BRIGHT, "WIFI:" + (savedSsid.length() ? savedSsid.substring(0, 14) : String("<NONE>"))); centre(56, 1, AMBER, rfStatus); centre(82, 1, MID, "CLK:SYNC  L:-1H R:+1H"); cachedMode = mode; uiDirty = false; return; }
-  if (mode == M_WIFI_PICK) { frame("SELECT WIFI"); for (int i = 0; i < min(5, (int)scans.size()); i++) menuRow(28 + i * 15, 13, i == wifiCur ? AMBER : BRIGHT, scans[i].label + " " + scans[i].rssi, i == wifiCur); cachedMode = mode; uiDirty = false; return; }
-  if (mode == M_WIFI_SAVED) { frame("SAVED WIFI"); for (int i = 0; i < wifiCount; i++) menuRow(28 + i * 12, 10, i == wifiSavedCur ? WARN : BRIGHT, wifiSsids[i], i == wifiSavedCur); cachedMode = mode; uiDirty = false; return; }
+  if (mode == M_WIFI_PICK) { frame("SELECT WIFI"); for (int i = 0; i < min(5, (int)scans.size()); i++) menuRow(24 + i * 16, 14, i == wifiCur ? AMBER : BRIGHT, scans[i].label + " " + scans[i].rssi, i == wifiCur); cachedMode = mode; uiDirty = false; return; }
+  if (mode == M_WIFI_SAVED) { frame("SAVED WIFI"); for (int i = 0; i < min(5, wifiCount); i++) menuRow(24 + i * 16, 14, i == wifiSavedCur ? WARN : BRIGHT, wifiSsids[i], i == wifiSavedCur); cachedMode = mode; uiDirty = false; return; }
   if (mode == M_RF_RUN) {
     frame(RF[rfCur]);
     if (rfDetailActive && rfCur == 0 && !scans.empty()) {
@@ -1731,11 +1745,11 @@ static void render(uint32_t now) {
     centre(25, 1, AMBER, rfStatus);
     if (rfCur == 3 || rfCur == 20) {
       int mx = 1; for (int ch = 1; ch <= 13; ch++) mx = max(mx, chanCount[ch]);
-      for (int ch = 1; ch <= 13; ch++) { int x = 14 + (ch - 1) * 8, h = chanCount[ch] * 48 / mx; gfx->drawRect(x, 44, 6, 48, DIM); if (h) gfx->fillRect(x, 92 - h, 6, h, (ch == 1 || ch == 6 || ch == 11) ? AMBER : BRIGHT); }
-    } else for (int i = 0; i < min(5, (int)scans.size()); i++) {
+      for (int ch = 1; ch <= 13; ch++) { int x = 14 + (ch - 1) * 8, h = chanCount[ch] * 48 / mx; gfx->drawRect(x, 44, 6, 48, DIM); if (h) gfx->fillRect(x, 92 - h, 6, h, (ch == 1 || ch == 6 || ch == 11) ? RING_COL : BRIGHT); }
+    } else for (int i = 0; i < min(4, (int)scans.size()); i++) {
       String rowTxt = scans[i].label + (scans[i].rssi ? (" " + String(scans[i].rssi)) : String(""));
       if (rfCur == 27 && i == selectedNetworkIndex) rowTxt = "*" + rowTxt;
-      menuRow(44 + i * 13, 11, i == rfListCur ? AMBER : BRIGHT, rowTxt, i == rfListCur);
+      menuRow(42 + i * 16, 14, i == rfListCur ? AMBER : BRIGHT, rowTxt, i == rfListCur);
     }
     if (rfCur == 0 && !scans.empty()) centre(112, 1, MID, "CLK: DETAILS");
     else if (rfCur == 24 && !scans.empty()) centre(112, 1, MID, "CLK: SEND WOL");
@@ -1760,14 +1774,16 @@ void setup() {
   pinMode(CHRG_IN, INPUT_PULLUP); pinMode(USB_DETECT, INPUT_PULLDOWN);
   Serial.begin(115200); analogReadResolution(12); analogSetPinAttenuation(BAT_ADC, ADC_11db);
   loadPrefs(); applyTz(); Wire.begin(I2C_SDA, I2C_SCL); readRtc();
+  if (brightIdx == 0) { brightIdx = 4; savePrefs(); }
   pinMode(TFT_RST, OUTPUT); digitalWrite(TFT_RST, LOW); delay(120); digitalWrite(TFT_RST, HIGH); delay(240);
   bus->begin(8000000); canvas->begin(8000000);
   bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(10);
   tft->displayOn(); tft->invertDisplay(true); gfxReady = true; ledsDetachOff();
   gfx->fillScreen(BG); flushGfx();
-  if (bootReason != ESP_RST_BROWNOUT && bootReason != ESP_RST_PANIC) playBootIntro(); else backlight(true);
+  playBootIntro();
   backReleasedSinceBoot = (digitalRead(BTN_BACK) == LOW);
-  lastActivity = timerLast = swLast = pomoLast = modeEnterAt = millis(); uiDirty = true; cachedMode = (Mode)-1; render(millis()); flushGfx();
+  lastActivity = timerLast = swLast = pomoLast = modeEnterAt = millis();
+  uiDirty = true; cachedMode = (Mode)-1; render(millis()); flushGfx();
 }
 
 void loop() {
