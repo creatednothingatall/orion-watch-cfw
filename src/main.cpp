@@ -1,8 +1,8 @@
-// DIONOS - Orion Watch CFW v5.1.3
+// DIONOS - Orion Watch CFW v5.1.5
 // Keeps LEDC PWM strictly on {6, 1, 4} (GPIO34 removed; GPIO4 blue enabled).
 // Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
-// Prevents M_LEDTEST / M_NAV from being hijacked by M_CHARGE re-wake.
-// Adds 1800ms hold-BTN_BACK shutdown: pulses POWEROFF HIGH for 150ms then releases to INPUT so wake works.
+// Prevents M_LEDTEST / M_NAV from being hijacked by M_CHARGE re-wake; removes wakeTouch() M_CHARGE hijack.
+// Adds 1800ms hold-BTN_BACK shutdown: pulses POWEROFF HIGH for 200ms, releases to INPUT, then ESP.restart() fallback.
 // Clears ST7735 framebuffer to BG before backlight(true) to prevent white-screen flashes on cold boot.
 // Leaves POWEROFF untouched in setup() to match v5.0.5 power-rail behavior; restores battCal 4.30f (3.50f..5.00f).
 #include <Arduino.h>
@@ -32,7 +32,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "5.1.3"
+#define FW_VERSION "5.1.5"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -471,10 +471,6 @@ static void backlight(bool on) {
 static bool advStoppedForSleep = false;
 static bool wakeTouch(uint32_t now) {
   lastActivity = now;
-  if (digitalRead(CHRG_IN) == LOW && mode != M_LEDTEST && mode != M_NAV) {
-    chargeScreenUntil = now + 4000UL;
-    if (mode != M_CHARGE) { mode = M_CHARGE; cachedMode = (Mode)-1; }
-  }
   if (!screenSleeping) return false;
   if (brightIdx == 0) brightIdx = 4;
   backlight(true); uiDirty = true; cachedMode = (Mode)-1;
@@ -491,12 +487,11 @@ static void shutdownSystemNow() {
   backlight(false);
   pinMode(POWEROFF, OUTPUT);
   digitalWrite(POWEROFF, HIGH);
-  delay(150);
-  // Release POWEROFF back to INPUT so the button/LDO wake path isn't permanently clamped
+  delay(200);
+  // Release POWEROFF back to INPUT and fall back to ESP.restart() if USB/latch kept it alive
   pinMode(POWEROFF, INPUT);
-  for (;;) {
-    delay(1000);
-  }
+  delay(100);
+  ESP.restart();
 }
 
 static uint32_t fbHash = 0;
@@ -1677,6 +1672,7 @@ void loop() {
     else if (!wasSleeping) {
       pulseVibro(30);
       switch (mode) {
+        case M_CHARGE: mode = M_MENU; break;
         case M_WATCH: mode = M_MENU; break;
         case M_MENU: { static const Mode dest[] = {M_CLOCKS,M_PHONE,M_APP_CAT,M_TIME,M_SYS,M_RF_CAT,M_ALERTS,M_WATCH,M_OPTIONS}; if (menuCur == 7) sendGb("{\"t\":\"findPhone\",\"n\":true}"); mode = dest[menuCur]; break; }
         case M_APP_CAT: appCatIdx = 0; appHoverCur = -1; appDescActive = false; mode = M_APPS; break;
