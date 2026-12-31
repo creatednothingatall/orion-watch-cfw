@@ -1,8 +1,9 @@
-// DIONOS - Orion Watch CFW v5.1.1
+// DIONOS - Orion Watch CFW v5.1.2
 // Keeps LEDC PWM strictly on {6, 1, 4} (GPIO34 removed; GPIO4 blue enabled).
 // Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
 // Prevents M_LEDTEST / M_NAV from being hijacked by M_CHARGE re-wake.
-// Adds 1800ms hold-BTN_BACK hardware/deep-sleep shutdown + brownout/reset guard + post-boot release check.
+// Adds 1800ms hold-BTN_BACK hardware shutdown (holds POWEROFF HIGH without esp_deep_sleep_start bounce).
+// Clears ST7735 framebuffer to BG before backlight(true) to prevent white-screen flashes on cold boot.
 // Leaves POWEROFF untouched in setup() to match v5.0.5 power-rail behavior; restores battCal 4.30f (3.50f..5.00f).
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
@@ -15,7 +16,6 @@
 #include <esp_sntp.h>
 #include <esp_wifi.h>
 #include <esp_system.h>
-#include <esp_sleep.h>
 #include <lwip/etharp.h>
 #include <lwip/netif.h>
 #include <qrcode.h>
@@ -32,7 +32,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "5.1.1"
+#define FW_VERSION "5.1.2"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -491,8 +491,12 @@ static void shutdownSystemNow() {
   backlight(false);
   pinMode(POWEROFF, OUTPUT);
   digitalWrite(POWEROFF, HIGH);
-  delay(80);
-  esp_deep_sleep_start();
+  delay(150);
+  // Stay parked while POWEROFF cuts the ME6217 LDO latch (avoids esp_deep_sleep_start wake bounce)
+  for (;;) {
+    digitalWrite(POWEROFF, HIGH);
+    delay(1000);
+  }
 }
 
 static uint32_t fbHash = 0;
@@ -1582,7 +1586,8 @@ static void startWifiPick() { frame("SCANNING WIFI"); centre(56, 1, BRIGHT, "PLE
 void setup() {
   bootReason = esp_reset_reason();
   ledcAttach(VIBRO, 5000, 8); ledcWrite(VIBRO, 0);
-  pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, LOW);
+  // Keep backlight off (HIGH on active-LOW TFT_BL) until ST7735 is reset and cleared to BG
+  pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, HIGH);
   for (int p : {LEVER_L, LEVER_R, LEVER_PUSH, BTN_BACK}) pinMode(p, INPUT_PULLDOWN);
   pinMode(CALIB_EN, OUTPUT); digitalWrite(CALIB_EN, LOW);
   pinMode(CHRG_IN, INPUT_PULLUP); pinMode(USB_DETECT, INPUT_PULLDOWN);
@@ -1592,6 +1597,7 @@ void setup() {
   bus->begin(8000000); canvas->begin(8000000);
   bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(10);
   tft->displayOn(); tft->invertDisplay(true); gfxReady = true; ledsDetachOff();
+  gfx->fillScreen(BG); flushGfx();
   if (bootReason != ESP_RST_BROWNOUT && bootReason != ESP_RST_PANIC) playBootIntro(); else backlight(true);
   backReleasedSinceBoot = (digitalRead(BTN_BACK) == LOW);
   lastActivity = timerLast = swLast = pomoLast = modeEnterAt = millis(); uiDirty = true; cachedMode = (Mode)-1; render(millis()); flushGfx();
