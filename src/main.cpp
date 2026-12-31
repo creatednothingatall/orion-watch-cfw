@@ -3,10 +3,7 @@
 // Probes IO45 and IO33 digitally in M_LEDTEST without ledcAttach(), restoring INPUT on exit.
 // Prevents M_LEDTEST / M_NAV from being hijacked by M_CHARGE re-wake.
 // Adds 1800ms hold-BTN_BACK hardware/deep-sleep shutdown + brownout/reset guard + post-boot release check.
-// Restores TFT_BL / screenSleeping cleanly on USB unplug + adds raw BAT_ADC mV in SYS INFO.
-// Raises battCal fallback to 4.85f (clamp 3.50f..5.20f) for low-reading packs.
-// Auto-scans BLE on RSSI RADAR entry + CLK rescan; expands BLE/GB nav parsing.
-// Categorised RF TOOLS and APPS submenus.
+// Holds POWEROFF (IO21) LOW in normal operation; restores TFT_BL on unplug + shows raw BAT_ADC mV.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <NimBLEDevice.h>
@@ -93,7 +90,6 @@ static float animPhase = 0.0f;
 static const char *MENU[] = {"CLOCKS","MUSIC","APPS","TIME SYNC","SYS INFO","RF TOOLS","ALERTS","FIND PHONE","OPTIONS"};
 static const char *CLOCKS[] = {"TIMER","STOPWATCH","ALARM"};
 
-// Categorised APPS
 static const char *APP_CATS[] = {"CALCULATORS","STRESS & BODY","TOOLS & RF","INFO & NAV"};
 static const char *APP_CAT_DESC[] = {
   "Calculator, subnet, hex, unit converter and resistor.",
@@ -138,7 +134,6 @@ static uint32_t appHoverSince = 0;
 static int appHoverCur = -1;
 static bool appDescActive = false;
 
-// Categorised RF TOOLS
 static const char *RF_CATS[] = {"WIFI TOOLS","BLUETOOTH","NETWORK","RF AUDIT"};
 static const char *RF_CAT_DESC[] = {
   "Wi-Fi scan, channel graph, wardrive, rogue AP, evil twin, clone.",
@@ -246,7 +241,6 @@ static float cachedVolts = -1;
 static BatteryDiag batDiag{};
 static float battCal = 4.85f;
 
-// Charge-time tracking via voltage counter (handles charger full-voltage ceiling)
 static bool chargeActive = false;
 static bool chargeHitNearFull = false;
 static uint32_t chargeStartMs = 0;
@@ -351,9 +345,7 @@ static float calibrateBatteryAdc() {
   batDiag.valid = false;
   return battCal;
 }
-static uint32_t battRawMv() {
-  return analogReadMilliVolts(BAT_ADC);
-}
+static uint32_t battRawMv() { return analogReadMilliVolts(BAT_ADC); }
 static float battVolts() {
   static float filtV = -1.0f;
   uint32_t sum = 0;
@@ -403,8 +395,6 @@ static void pulseVibro(uint16_t ms = 35) {
 }
 static void vibroStop() { vibroWrite(false); vibroOffAt = 0; }
 
-// Safe 3-pin LEDC PWM set: IO6 (LED rail), IO1 (RGB_R / yellow), IO4 (RGB_G / blue).
-// GPIO34 has no LED; IO26, IO33, and IO45 are excluded from ledcAttach().
 static void ledsDetachOff() {
   if (ledPwmAttached) {
     for (int p : {6, 1, 4}) ledcDetach(p);
@@ -458,20 +448,9 @@ static void probeTopLedsDigital(int step, bool active) {
     if (step == 4) targetPin = 45;
     if (step == 5) targetPin = 33;
   }
-  if (lastPin != -1 && lastPin != targetPin) {
-    pinMode(lastPin, INPUT);
-    lastPin = -1;
-  }
-  if (targetPin != -1) {
-    pinMode(targetPin, OUTPUT);
-    digitalWrite(targetPin, LOW);
-    lastPin = targetPin;
-  }
-  if (!active) {
-    pinMode(45, INPUT);
-    pinMode(33, INPUT);
-    lastPin = -1;
-  }
+  if (lastPin != -1 && lastPin != targetPin) { pinMode(lastPin, INPUT); lastPin = -1; }
+  if (targetPin != -1) { pinMode(targetPin, OUTPUT); digitalWrite(targetPin, LOW); lastPin = targetPin; }
+  if (!active) { pinMode(45, INPUT); pinMode(33, INPUT); lastPin = -1; }
 }
 
 static const int BL_DUTY[] = {255, 205, 150, 80, 0};
