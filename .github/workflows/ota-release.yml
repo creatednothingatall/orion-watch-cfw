@@ -3,7 +3,7 @@ name: Build and Release DIONOS OTA
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
 
 permissions:
   contents: write
@@ -12,31 +12,26 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
 
-      - name: Cache PlatformIO
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: |
             ~/.platformio
             .pio
           key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
 
-      - name: Install PlatformIO and esptool
-        run: pip install --upgrade platformio esptool
+      - run: pip install --upgrade platformio esptool
 
-      - name: Build firmware
-        run: pio run -e orion_s3
+      - run: pio run -e orion_s3
 
-      - name: Merge bootloader, partitions, and app into one 0x0 binary
+      - name: Merge firmware
         run: |
           esptool.py --chip esp32s3 merge_bin \
             -o firmware-merged.bin \
@@ -46,12 +41,11 @@ jobs:
             0xe000 ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin \
             0x10000 .pio/build/orion_s3/firmware.bin
 
-      - name: Stage firmware.bin
-        run: cp .pio/build/orion_s3/firmware.bin firmware.bin
+      - run: cp .pio/build/orion_s3/firmware.bin firmware.bin
 
-      - name: Build release notes
+      - name: Release notes
         run: |
-          git fetch --tags --prune --depth=0 || true
+          git fetch --tags --prune || true
           PREV_TAG=$(git tag --sort=-creatordate | grep -v "^${GITHUB_REF_NAME}$" | head -n 1 || true)
           {
             echo "## Changes"
@@ -72,10 +66,9 @@ jobs:
           } > release_notes.md
           cat release_notes.md
 
-      - name: Publish GitHub Release assets
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            firmware.bin
-            firmware-merged.bin
-          body_path: release_notes.md
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" firmware.bin firmware-merged.bin --clobber
+          gh release edit "${GITHUB_REF_NAME}" --notes-file release_notes.md
