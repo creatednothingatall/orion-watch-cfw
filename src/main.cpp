@@ -501,12 +501,43 @@ static void frame(const char *title) {
   gfx->drawFastHLine(4, 19, 120, BRIGHT);
   centre(8, 1, AMBER, title);
 }
+static void drawRfChrome() {
+  gfx->drawFastHLine(6, 21, 34, CYAN); gfx->drawFastHLine(88, 21, 34, CYAN);
+  gfx->drawPixel(64, 21, NEON_ORANGE);
+  gfx->drawFastVLine(6, 22, 5, CYAN); gfx->drawFastVLine(121, 22, 5, CYAN);
+}
+static void drawSignalPips(int x, int y, int rssi, bool sel) {
+  int lvl = rssi >= -55 ? 4 : rssi >= -65 ? 3 : rssi >= -75 ? 2 : rssi >= -88 ? 1 : 0;
+  for (int i = 0; i < 4; i++) {
+    int h = 3 + i * 2;
+    uint16_t c = i < lvl ? (sel ? NEON_ORANGE : (i == 3 ? CYAN : BRIGHT)) : DIM;
+    gfx->fillRect(x + i * 5, y + 9 - h, 3, h, c);
+  }
+}
 static void drawScanProgress(const char *title, const char *status, int pct) {
-  lastActivity = millis(); frame(title); centre(44, 1, AMBER, status);
+  lastActivity = millis(); frame(title); drawRfChrome();
   pct = constrain(pct, 0, 100);
-  gfx->drawRect(14, 66, 100, 12, MID);
-  int w = (pct * 96) / 100; if (w > 0) gfx->fillRect(16, 68, w, 8, BRIGHT);
-  char pb[12]; snprintf(pb, sizeof(pb), "%d%%", pct); centre(86, 1, BRIGHT, pb); flushGfx();
+  const int cx = 64, cy = 58, R = 25;
+  gfx->drawCircle(cx, cy, 17, DIM);
+  float sweep = fmodf(millis() * 0.006f, 6.28318f);
+  for (int i = 0; i < 28; i++) {
+    float a = i * 6.28318f / 28.0f - 1.5708f;
+    bool lit = (i * 100 / 28) < pct;
+    float d = fabsf(fmodf(a - sweep + 9.42478f, 6.28318f) - 3.14159f);
+    uint16_t c = lit ? (d < 0.45f ? WHITE : (i % 7 == 0 ? NEON_ORANGE : CYAN)) : DIM;
+    int x1 = cx + (int)(cosf(a) * (R - 4)), y1 = cy + (int)(sinf(a) * (R - 4));
+    int x2 = cx + (int)(cosf(a) * R), y2 = cy + (int)(sinf(a) * R);
+    gfx->drawLine(x1, y1, x2, y2, c);
+  }
+  gfx->drawLine(cx, cy, cx + (int)(cosf(sweep) * 16), cy + (int)(sinf(sweep) * 16), blend565(CYAN, BG, 120));
+  gfx->fillCircle(cx, cy, 2, NEON_ORANGE);
+  char pb[12]; snprintf(pb, sizeof(pb), "%d%%", pct); centre(cy - 4, 1, WHITE, pb);
+  centre(92, 1, AMBER, status);
+  for (int i = 0; i < 24; i++) {
+    int h = 2 + (int)(fabsf(sinf(millis() * 0.008f + i * 0.7f)) * (2 + pct / 18));
+    gfx->drawFastVLine(16 + i * 4, 112 - h, h, i * 100 / 24 < pct ? BRIGHT : DIM);
+  }
+  flushGfx();
 }
 static void drawScrollbar(int total, int vis, int start) {
   if (total <= vis) return;
@@ -1406,10 +1437,17 @@ static void drawRadar() {
   for (size_t i = 0; i < scans.size() && i < 10; i++) {
     float norm = constrain((scans[i].rssi + 100) / 65.0f, 0.15f, 1.0f);
     float r = (1.0f - norm) * (R - 3), ang = i * 0.628f + 0.3f;
-    uint16_t dotCol = (i == (size_t)rfListCur) ? WHITE : (scans[i].rssi > -60 ? AMBER : CYAN);
-    gfx->fillCircle(cx + (int)(cosf(ang) * r), cy + (int)(sinf(ang) * r), 2, dotCol);
+    float da = fabsf(fmodf(ang - radarAngle + 9.42478f, 6.28318f) - 3.14159f);
+    uint16_t dotCol = (i == (size_t)rfListCur) ? WHITE : (da < 0.5f ? NEON_ORANGE : (scans[i].rssi > -60 ? AMBER : CYAN));
+    int bx = cx + (int)(cosf(ang) * r), by = cy + (int)(sinf(ang) * r);
+    if (da < 0.5f) gfx->drawCircle(bx, by, 4, blend565(NEON_ORANGE, BG, 110));
+    gfx->fillCircle(bx, by, 2, dotCol);
   }
-  gfx->drawLine(cx, cy, cx + (int)(cosf(radarAngle) * R), cy + (int)(sinf(radarAngle) * R), BRIGHT);
+  for (int i = 7; i >= 1; i--) {
+    float a = radarAngle - i * 0.09f;
+    gfx->drawLine(cx, cy, cx + (int)(cosf(a) * R), cy + (int)(sinf(a) * R), blend565(CYAN, BG, 28 + (7 - i) * 22));
+  }
+  gfx->drawLine(cx, cy, cx + (int)(cosf(radarAngle) * R), cy + (int)(sinf(radarAngle) * R), WHITE);
   radarAngle = fmodf(radarAngle + 0.35f, 6.28318f);
 
   for (int i = 0; i < 4 && i < (int)scans.size(); i++) {
@@ -1670,7 +1708,7 @@ static void render(uint32_t now) {
   if (mode == M_WIFI_PICK) { frame("SELECT WIFI"); for (int i = 0; i < min(5, (int)scans.size()); i++) menuRow(28 + i * 15, 13, i == wifiCur ? NEON_ORANGE : BRIGHT, scans[i].label + " " + scans[i].rssi, i == wifiCur, 1); cachedMode = mode; uiDirty = false; return; }
   if (mode == M_WIFI_SAVED) { frame("SAVED WIFI"); for (int i = 0; i < wifiCount; i++) menuRow(28 + i * 12, 10, i == wifiSavedCur ? WARN : BRIGHT, wifiSsids[i], i == wifiSavedCur, 1); cachedMode = mode; uiDirty = false; return; }
   if (mode == M_RF_RUN) {
-    frame(RF[rfCur]);
+    frame(RF[rfCur]); drawRfChrome();
     if (rfDetailActive && rfCur == 0 && !scans.empty()) {
       const Scan &ap = scans[rfListCur];
       centre(26, 1, AMBER, ap.full.substring(0, 20)); centre(42, 1, BRIGHT, String("CH:") + ap.channel + "  RSSI:" + ap.rssi);
@@ -1680,7 +1718,14 @@ static void render(uint32_t now) {
     centre(25, 1, AMBER, rfStatus);
     if (rfCur == 3 || rfCur == 20) {
       int mx = 1; for (int ch = 1; ch <= 13; ch++) mx = max(mx, chanCount[ch]);
-      for (int ch = 1; ch <= 13; ch++) { int x = 14 + (ch - 1) * 8, h = chanCount[ch] * 48 / mx; gfx->drawRect(x, 44, 6, 48, DIM); if (h) gfx->fillRect(x, 92 - h, 6, h, (ch == 1 || ch == 6 || ch == 11) ? AMBER : BRIGHT); }
+      for (int ch = 1; ch <= 13; ch++) {
+        int x = 14 + (ch - 1) * 8, h = chanCount[ch] * 44 / mx;
+        gfx->drawRect(x, 44, 6, 48, DIM);
+        uint16_t c = chanCount[ch] == mx && mx > 1 ? (((now / 350) % 2) ? NEON_ORANGE : AMBER) : (ch == 1 || ch == 6 || ch == 11) ? CYAN : BRIGHT;
+        if (h) { gfx->fillRect(x + 1, 92 - h, 4, h, c); gfx->drawFastHLine(x, 92 - h, 6, WHITE); }
+        if (ch == 1 || ch == 6 || ch == 11) { gfx->setTextSize(1); gfx->setTextColor(MID, BG); gfx->setCursor(x, 96); gfx->print(ch); }
+      }
+      gfx->drawFastHLine(12, 92, 104, MID);
     } else if (rfCur == 22 && scans.size() >= 4) {
       for (int i = 0; i < 4; i++) {
         int x = 10 + (i % 2) * 56, y = 40 + (i / 2) * 34;
@@ -1697,16 +1742,16 @@ static void render(uint32_t now) {
         if (bw > 0) gfx->fillRect(50, y + 2, bw, 6, i == 0 ? BRIGHT : AMBER);
       }
     } else {
-      for (int i = 0; i < min(4, (int)scans.size()); i++) {
-        int y = 40 + i * 14; bool sel = (i == rfListCur);
+      int start = constrain(rfListCur - 3, 0, max(0, (int)scans.size() - 4));
+      for (int row = 0; row < min(4, (int)scans.size()); row++) {
+        int i = start + row;
+        int y = 40 + row * 14; bool sel = (i == rfListCur);
         String rowTxt = scans[i].label;
         if (rfCur == 27 && i == selectedNetworkIndex) rowTxt = "*" + rowTxt;
         menuRow(y, 12, sel ? NEON_ORANGE : BRIGHT, rowTxt, sel, -1);
-        if (scans[i].rssi < 0) {
-          int bw = constrain((scans[i].rssi + 100) * 24 / 65, 2, 24);
-          gfx->fillRect(92, y + 3, bw, 5, sel ? NEON_ORANGE : BRIGHT);
-        }
+        if (scans[i].rssi < 0) drawSignalPips(96, y + 1, scans[i].rssi, sel);
       }
+      if ((int)scans.size() > 4) drawScrollbar((int)scans.size(), 4, start);
       if (!scans.empty()) {
         const Scan &s = scans[constrain(rfListCur, 0, (int)scans.size() - 1)];
         gfx->fillRect(6, 98, 116, 22, DIM); gfx->drawRect(6, 98, 116, 22, MID);
