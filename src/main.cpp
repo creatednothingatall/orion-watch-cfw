@@ -255,7 +255,7 @@ static float cachedVolts = -1;
 static BatteryDiag batDiag{};
 static float battCal = 4.30f;
 
-static bool chargeActive = false, chargeHitNearFull = false, chargeSessionDone = false;
+static bool chargeActive = false, chargeDismissed = false, chargeHitNearFull = false, chargeSessionDone = false;
 static uint32_t chargeStartMs = 0, chargeFullSinceMs = 0, lastChargeSec = 0;
 
 static String wxCond = "", wxLoc = "", musTrack = "", musArtist = "";
@@ -458,9 +458,9 @@ static const int BL_DUTY[] = {255, 205, 150, 80, 0};
 static void backlight(bool on) {
   if (on && brightIdx > 0) {
     if (gfxReady) {
-      bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(120); // ST7735 needs ~120ms after sleep-out
+      bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(120);
       tft->displayOn(); tft->invertDisplay(true);
-      canvas->flush(); fbHash = 0xFFFFFFFFUL; // panel GRAM is blank after sleep, force a redraw flush
+      canvas->flush(); fbHash = 0xFFFFFFFFUL;
     }
     ledcDetach(TFT_BL); ledcAttach(TFT_BL, 5000, 8); ledcWrite(TFT_BL, BL_DUTY[brightIdx]); screenSleeping = false;
   } else {
@@ -708,12 +708,15 @@ static void rainHud(int y, float v) {
 }
 
 static void updateChargeTimer(uint32_t now, float vbat) {
-  bool charging = (digitalRead(CHRG_IN) == LOW) && (mode != M_LEDTEST) && (mode != M_NAV);
+  static bool rawCharging = false; static uint32_t rawSince = 0;
+  bool raw = (digitalRead(CHRG_IN) == LOW) && (mode != M_LEDTEST) && (mode != M_NAV);
+  if (raw != rawCharging) { rawCharging = raw; rawSince = now; }
+  bool charging = chargeActive ? (raw || now - rawSince < 800) : (raw && now - rawSince >= 300);
   if (charging && !chargeActive) {
     chargeActive = true; chargeHitNearFull = false; chargeSessionDone = false;
     chargeStartMs = now; chargeFullSinceMs = 0; chargeScreenUntil = now + 4000UL;
     if (screenSleeping) backlight(true);
-    mode = M_CHARGE; cachedMode = (Mode)-1; uiDirty = true;
+    if (!chargeDismissed) { mode = M_CHARGE; cachedMode = (Mode)-1; uiDirty = true; }
   }
   if (charging && chargeActive) {
     if (vbat >= 4.05f) chargeHitNearFull = true;
@@ -724,10 +727,13 @@ static void updateChargeTimer(uint32_t now, float vbat) {
   }
   if (!charging && chargeActive) {
     if (!chargeSessionDone && chargeHitNearFull && (now - chargeStartMs >= 60000UL)) lastChargeSec = (now - chargeStartMs) / 1000UL;
-    chargeActive = false; chargeHitNearFull = false; chargeFullSinceMs = 0; chargeScreenUntil = 0;
+    chargeActive = false; chargeDismissed = false; chargeHitNearFull = false; chargeFullSinceMs = 0; chargeScreenUntil = 0;
     lastActivity = now; if (brightIdx == 0) brightIdx = 4; backlight(true);
     if (mode == M_CHARGE) mode = M_WATCH;
     cachedMode = (Mode)-1; uiDirty = true;
+  }
+  if (mode == M_CHARGE && chargeScreenUntil && now >= chargeScreenUntil && !screenSleeping) {
+    chargeScreenUntil = 0; backlight(false);
   }
 }
 static void formatChargeTime(char *out, size_t len) {
@@ -1981,7 +1987,8 @@ void loop() {
     else if (!wasSleeping) {
       pulseVibro(30);
       switch (mode) {
-        case M_CHARGE: case M_WATCH: mode = M_MENU; break;
+        case M_CHARGE: chargeDismissed = true; mode = M_MENU; break;
+        case M_WATCH: mode = M_MENU; break;
         case M_MENU: { static const Mode dest[] = {M_CLOCKS,M_PHONE,M_APP_CAT,M_TIME,M_SYS,M_RF_CAT,M_ALERTS,M_WATCH,M_OPTIONS}; if (menuCur == 7) sendGb("{\"t\":\"findPhone\",\"n\":true}"); mode = dest[menuCur]; break; }
         case M_APP_CAT: appCatIdx = 0; appHoverCur = -1; appDescActive = false; mode = M_APPS; break;
         case M_RF_CAT: rfCatIdx = 0; rfHoverCur = -1; rfDescActive = false; mode = M_RF_MENU; break;
@@ -2058,7 +2065,8 @@ void loop() {
     bool wasSleeping = wakeTouch(now); if (ringing) stopRinging();
     else if (!wasSleeping) {
       pulseVibro(20);
-      if (mode == M_OTA && !otaBusy) mode = M_OPTIONS;
+      if (mode == M_CHARGE) { chargeDismissed = true; mode = M_WATCH; }
+      else if (mode == M_OTA && !otaBusy) mode = M_OPTIONS;
       else if (mode == M_RF_RUN && rfDetailActive) { rfDetailActive = false; cachedMode = (Mode)-1; }
       else if (mode == M_TIMER || mode == M_STOPWATCH || mode == M_ALARM) mode = M_CLOCKS;
       else if (mode == M_CLOCKS || mode == M_OPTIONS || mode == M_APP_CAT || mode == M_RF_CAT) mode = M_MENU;
