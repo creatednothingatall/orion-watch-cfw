@@ -45,23 +45,12 @@ jobs:
 
       - name: Release notes
         run: |
-          git fetch --tags --prune || true
-          PREV_TAG=$(git tag --sort=-creatordate | grep -v "^${GITHUB_REF_NAME}$" | head -n 1 || true)
+          MAIN_CPP=$(find . -name main.cpp -not -path './.pio/*' | head -n 1)
           {
-            echo "## Changes"
-            if [ -n "$PREV_TAG" ]; then
-              git log --no-merges --pretty=format:"- %s (%h)" "${PREV_TAG}..HEAD" || true
-            else
-              git log -n 20 --no-merges --pretty=format:"- %s (%h)" || true
-            fi
-            VER="${GITHUB_REF_NAME#v}"
-            if [ -f CHANGELOG.md ]; then
-              NOTES=$(awk "/^## \\[?${VER}\\]?/{flag=1; next} /^## /{flag=0} flag" CHANGELOG.md)
-              if [ -n "$NOTES" ]; then
-                echo ""
-                echo "## Highlights"
-                echo "$NOTES"
-              fi
+            echo "## What's changed"
+            echo ""
+            if [ -n "$MAIN_CPP" ]; then
+              sed -n '1,/^#include/p' "$MAIN_CPP" | grep '^//' | sed 's|^// \{0,1\}||' | tail -n +2
             fi
           } > release_notes.md
           cat release_notes.md
