@@ -316,7 +316,7 @@ static void render(uint32_t now);
 static void flushGfx();
 static void radioOff();
 static void sortScans();
-static void pulseVibro(uint16_t ms);
+static void pulseVibro(uint16_t ms = 35, bool allowInDnd = false);
 static void vibroStop();
 static void applyNotifyLeds(bool r, bool g, bool b, bool br);
 static void ledsDetachOff();
@@ -404,7 +404,7 @@ static int battPct(float v) {
 
 static const int VIB_DUTY[] = {110, 185, 255};
 static void vibroWrite(bool on) { ledcWrite(VIBRO, on ? VIB_DUTY[vibStr] : 0); }
-static void pulseVibro(uint16_t ms = 35, bool allowInDnd = false) {
+static void pulseVibro(uint16_t ms, bool allowInDnd) {
   if (!vibOn || !ms) return;
   if (dndMode && !allowInDnd) return;
   if (ms <= 90) { vibroWrite(true); delay(ms); vibroWrite(false); vibroOffAt = 0; }
