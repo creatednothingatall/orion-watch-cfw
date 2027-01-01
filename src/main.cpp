@@ -1,4 +1,4 @@
-// DIONOS - Orion Watch CFW v6.1.5
+// DIONOS - Orion Watch CFW v6.1.6
 // Built on v6.1.3 baseline:
 // - Alerts history cycling (alerts[0..2]) in M_ALERTS via L/R
 // - DND mode + 12h/24h clock toggles in OPTIONS & Preferences
@@ -37,7 +37,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "6.1.5"
+#define FW_VERSION "6.1.6"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -453,10 +453,15 @@ static void probeTopLedsDigital(int step, bool active) {
   if (!active) { pinMode(45, INPUT); pinMode(33, INPUT); lastPin = -1; }
 }
 
+static uint32_t fbHash = 0;
 static const int BL_DUTY[] = {255, 205, 150, 80, 0};
 static void backlight(bool on) {
   if (on && brightIdx > 0) {
-    if (gfxReady) { bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(8); tft->displayOn(); tft->invertDisplay(true); }
+    if (gfxReady) {
+      bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(120); // ST7735 needs ~120ms after sleep-out
+      tft->displayOn(); tft->invertDisplay(true);
+      canvas->flush(); fbHash = 0xFFFFFFFFUL; // panel GRAM is blank after sleep, force a redraw flush
+    }
     ledcDetach(TFT_BL); ledcAttach(TFT_BL, 5000, 8); ledcWrite(TFT_BL, BL_DUTY[brightIdx]); screenSleeping = false;
   } else {
     ledcDetach(TFT_BL); pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, HIGH);
@@ -485,7 +490,6 @@ static void shutdownSystemNow() {
   esp_deep_sleep_start();
 }
 
-static uint32_t fbHash = 0;
 static uint32_t canvasHash() {
   uint16_t *fb = canvas->getFramebuffer(); if (!fb) return 0;
   uint32_t h = 2166136261UL; for (int i = 0; i < 128 * 128; i += 4) { h ^= fb[i]; h *= 16777619UL; } return h;
@@ -1888,7 +1892,7 @@ void setup() {
   loadPrefs(); applyTz(); Wire.begin(I2C_SDA, I2C_SCL); readRtc();
   pinMode(TFT_RST, OUTPUT); digitalWrite(TFT_RST, LOW); delay(120); digitalWrite(TFT_RST, HIGH); delay(240);
   bus->begin(8000000); canvas->begin(8000000);
-  bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(10);
+  bus->beginWrite(); bus->writeCommand(0x11); bus->endWrite(); delay(120);
   tft->displayOn(); tft->invertDisplay(true); gfxReady = true; ledsDetachOff();
   gfx->fillScreen(BG); flushGfx();
   if (bootReason != ESP_RST_BROWNOUT && bootReason != ESP_RST_PANIC && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED) playBootIntro(); else backlight(true);
