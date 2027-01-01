@@ -1,5 +1,5 @@
-// DIONOS - Orion Watch CFW v6.1.1
-// Built on v5.1.5 hardware/power/UI baseline:
+// DIONOS - Orion Watch CFW v6.1.2
+// Built on v6.1.1 hardware/power/UI baseline:
 // - Native v5.1.5 RGB565 colours & original laser-etched boot intro
 // - Original lever-wheel M_WIFI_PASS character entry + wifiPasses[8] persistence
 // - Original watchface spacing + blinking colon + no RAM bar on M_WATCH (RAM in M_SYS)
@@ -37,7 +37,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "6.1.1"
+#define FW_VERSION "6.1.2"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
