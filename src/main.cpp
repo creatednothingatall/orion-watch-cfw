@@ -4,7 +4,7 @@
 // - Original lever-wheel M_WIFI_PASS character entry + wifiPasses[8] persistence
 // - Original watchface spacing + blinking colon + no RAM bar on M_WATCH (RAM in M_SYS)
 // - Original v5.1.5 CHARGING screen (Nixie removed)
-// - SHOWCASE apps: CROWD RADAR, REACTION, SOS BEACON, GEIGER EMF, PARTY VIS (no screensaver)
+// - SHOWCASE apps: CROWD RADAR, REACTION, SOS BEACON, GEIGER EMF, PARTY VIS, DONKEY KONG
 // - Tap-tempo + LED beat flash in M_METRO + dedicated M_OTA screen
 // - Async progress bars for Wi-Fi, Channel & BLE scans + detailed non-radar RF views
 #include <Arduino.h>
@@ -68,6 +68,7 @@ static constexpr OtaConfig OTA_CFG{
 static constexpr uint16_t BG = 0x0000, BRIGHT = 0x07E0, MID = 0x0540;
 static constexpr uint16_t DIM = 0x0200, AMBER = 0xFD20, CYAN = 0x07FF, WARN = 0xF800, WHITE = 0xFFFF;
 static constexpr uint16_t PIP_ORANGE = 0xFA20;
+static constexpr uint16_t DK_RED = 0xF800, DK_PINK = 0xF81F, DK_BLUE = 0x03FF, DK_BROWN = 0xA145, DK_YELLOW = 0xFFE0;
 
 static Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, GFX_NOT_DEFINED, TFT_SCK, TFT_MOSI, GFX_NOT_DEFINED);
 static Arduino_GFX *tft = new Arduino_ST7735(bus, TFT_RST, 1, true, 128, 128, 0, 32, 0, 32);
@@ -82,7 +83,7 @@ enum Mode { M_WATCH, M_MENU, M_TIME, M_WIFI_PICK, M_WIFI_PASS, M_SYS,
             M_CALC, M_SUBNET, M_HEX, M_FLASH, M_QR, M_POMO, M_AGENDA, M_CAMERA, M_BATGRAPH,
             M_CALL, M_TOTP, M_PASSGEN, M_DICE, M_METRO, M_MORSE, M_MOON, M_NAV,
             M_WIFI_SAVED, M_LEDTEST, M_UNIT, M_RESIST, M_SIMON, M_BREATH, M_CHARGE,
-            M_CROWD, M_REACT, M_SOS, M_GEIGER, M_PARTY, M_OTA };
+            M_CROWD, M_REACT, M_SOS, M_GEIGER, M_PARTY, M_OTA, M_DK };
 static Mode mode = M_WATCH, cachedMode = (Mode)-1;
 static bool uiDirty = true, screenSleeping = false, gfxReady = false;
 static uint32_t lastActivity = 0, lastTick = 0, vibroOffAt = 0, modeEnterAt = 0;
@@ -97,26 +98,26 @@ static const char *CLOCKS[] = {"TIMER","STOPWATCH","ALARM"};
 
 static const char *APP_CATS[] = {"SHOWCASE","CALCULATORS","STRESS & BODY","TOOLS & RF","INFO & NAV"};
 static const char *APP_CAT_DESC[] = {
-  "Crowd radar, reaction, SOS strobe, Geiger EMF, party vis.",
+  "Crowd radar, reaction, SOS, Geiger, party, DK.",
   "Calculator, subnet, hex, unit converter and resistor.",
   "Pomodoro, breathing, tap-tempo metronome and Simon.",
   "Flashlight, QR Wi-Fi, camera, TOTP, pass, dice, Morse, LED.",
   "Agenda, battery graph, moon/sun and turn-by-turn nav."
 };
 static const int APP_CAT_ITEMS[5][8] = {
-  {21, 22, 23, 24, 25, -1, -1, -1},
+  {21, 22, 23, 24, 25, 26, -1, -1},
   {0, 1, 2, 17, 18, -1, -1, -1},
   {5, 20, 12, 19, -1, -1, -1, -1},
   {3, 4, 7, 9, 10, 11, 13, 16},
   {6, 8, 14, 15, -1, -1, -1, -1}
 };
-static const int APP_CAT_COUNTS[5] = {5, 5, 4, 8, 4};
+static const int APP_CAT_COUNTS[5] = {6, 5, 4, 8, 4};
 
 static const char *APPS[] = {
   "CALCULATOR","SUBNET CALC","HEX CONV","FLASHLIGHT","QR WIFI","POMODORO","AGENDA",
   "CAMERA","BATTERY GRAPH","TOTP","PASS GEN","DICE","METRONOME","MORSE","MOON/SUN",
   "NAVIGATION","LED TEST","UNIT CONV","RESISTOR","SIMON","BREATHING",
-  "CROWD RADAR","REACTION","SOS BEACON","GEIGER EMF","PARTY VIS"
+  "CROWD RADAR","REACTION","SOS BEACON","GEIGER EMF","PARTY VIS","DONKEY KONG"
 };
 static const char *APP_DESC[] = {
   "4x5 grid calculator. L/R moves cursor, CLK presses key.",
@@ -144,7 +145,8 @@ static const char *APP_DESC[] = {
   "Fastest draw reflex test in ms. Beat your saved best.",
   "Max-brightness SOS (... --- ...) & strobe beacon.",
   "EMF/radiation needle gauge with live vibro ticks.",
-  "Beat-synced equalizer bars + flashing case LEDs."
+  "Beat-synced equalizer bars + flashing case LEDs.",
+  "1981 arcade 25m stage. L/R run, CLK jump/climb."
 };
 static int appCatCur = 0, appCatIdx = 0, appCur = 0;
 static uint32_t appHoverSince = 0;
@@ -304,7 +306,7 @@ static volatile int chanFrames = 0;
 static bool gattStage = false;
 static String gattAddr;
 
-// ---- Showcase state (no screensaver) ----
+// ---- Showcase state ----
 static int reactState = 0;
 static uint32_t reactGoAt = 0, reactResultMs = 0, reactBestMs = 9999;
 static bool sosStrobe = false;
@@ -312,6 +314,36 @@ static uint32_t geigerNextTick = 0;
 static int geigerLevel = 12;
 static int partyBars[8] = {18, 24, 30, 36, 36, 30, 24, 18};
 static uint32_t partyNextBar = 0;
+
+// ---- Donkey Kong (1981) 25m Arcade State ----
+struct DkGirder { float yL, yR; int x0, x1; };
+struct DkLadder { int x, yTop, yBot; bool broken; };
+struct DkBarrel { bool active, blue, onLadder; float x, y, vx, vy; int ladderIdx; };
+struct DkFire   { bool active; float x, y, vx; uint32_t nextTurn; };
+struct DkHammer { int x, y; bool taken; };
+
+static const DkGirder DK_G[6] = {
+  {121.0f, 117.0f, 4, 124},
+  { 99.0f, 103.0f, 4, 116},
+  { 85.0f,  81.0f, 12, 124},
+  { 63.0f,  67.0f, 4, 116},
+  { 49.0f,  45.0f, 12, 124},
+  { 31.0f,  31.0f, 4, 108}
+};
+static const DkLadder DK_L[9] = {
+  {106, 102, 118, false}, { 48, 100, 119, true},  { 28,  84,  99, false},
+  { 62,  83, 101, false}, {104,  66,  82, false}, { 66,  65,  83, true},
+  { 26,  48,  63, false}, { 88,  46,  65, false}, { 98,  31,  46, false}
+};
+static int dkScore = 0, dkHiScore = 0, dkLives = 3, dkLevel = 1, dkBonus = 5000;
+static int dkState = 0; // 0=PLAY, 1=WIN, 2=DEAD, 3=GAMEOVER
+static uint32_t dkStateUntil = 0, dkLastTick = 0, dkNextBarrel = 0, dkHammerUntil = 0;
+static int dkBarrelCount = 0;
+static float dkPx = 22.0f, dkPy = 116.0f, dkVx = 0.0f, dkVy = 0.0f;
+static bool dkFacingR = true, dkOnGround = true, dkOnLadder = false, dkJumpScored = false;
+static DkBarrel dkBarrels[8];
+static DkFire dkFires[3];
+static DkHammer dkHammers[2];
 
 // ---- OTA UI state ----
 static String otaStatus = "CLK: CHECK GH";
@@ -691,6 +723,7 @@ static void loadPrefs() {
   for (int i = 0; i < 8; i++) { char k[5]; snprintf(k,5,"ws%d",i); wifiSsids[i] = prefs.getString(k, ""); snprintf(k,5,"wp%d",i); wifiPasses[i] = prefs.getString(k, ""); }
   alarmOn = prefs.getBool("alm_en", false); alarmH = prefs.getInt("alm_h", 7); alarmM = prefs.getInt("alm_m", 0);
   timerSetMin = prefs.getInt("tmr_m", 5); vibStr = prefs.getInt("vstr", 1); reactBestMs = prefs.getUInt("rbest", 9999);
+  dkHiScore = prefs.getInt("dkhi", 0);
   prefs.end();
   brightIdx = constrain(brightIdx, 0, 4); ledBright = constrain(ledBright, 0, 2); vibStr = constrain(vibStr, 0, 2);
   autoOffIdx = constrain(autoOffIdx, 0, 3); appSleepIdx = constrain(appSleepIdx, 0, 3);
@@ -1128,6 +1161,210 @@ static void stopWiFiClone() { vibroStop(); WiFi.softAPdisconnect(true); wifiClon
 static void startWiFiClone() { if (scans.empty() || selectedNetworkIndex < 0) runWiFiSelect(); if (!scans.empty() && selectedNetworkIndex >= 0) startClone(selectedNetworkIndex); }
 static void runWiFiClone() { if (wifiCloneActive) { stopWiFiClone(); return; } runWiFiSelect(); startWiFiClone(); }
 
+static void dkResetStage(bool fullReset) {
+  if (fullReset) { dkScore = 0; dkLives = 3; dkLevel = 1; }
+  dkBonus = 5000; dkState = 0; dkBarrelCount = 0; dkHammerUntil = 0;
+  dkPx = 22.0f; dkPy = DK_G[0].yL - 4.0f; dkVx = 0; dkVy = 0;
+  dkFacingR = true; dkOnGround = true; dkOnLadder = false; dkJumpScored = false;
+  for (auto &b : dkBarrels) b.active = false;
+  for (auto &f : dkFires) f.active = false;
+  dkHammers[0] = {18, 92, false};
+  dkHammers[1] = {20, 42, false};
+  dkNextBarrel = millis() + 900UL;
+}
+static void dkStartNewGame() {
+  prefs.begin("dionos", true); dkHiScore = prefs.getInt("dkhi", 0); prefs.end();
+  dkResetStage(true); dkLastTick = millis();
+}
+static float dkGirderY(int g, float x) {
+  const DkGirder &gd = DK_G[g];
+  if (gd.x1 == gd.x0) return gd.yL;
+  float t = constrain((x - gd.x0) / (float)(gd.x1 - gd.x0), 0.0f, 1.0f);
+  return gd.yL + (gd.yR - gd.yL) * t;
+}
+static int dkNearestGirder(float x, float y, float tol) {
+  for (int g = 0; g < 6; g++) {
+    if (x < DK_G[g].x0 - 2 || x > DK_G[g].x1 + 2) continue;
+    float gy = dkGirderY(g, x);
+    if (fabsf(y - gy) <= tol) return g;
+  }
+  return -1;
+}
+static void dkDie(uint32_t now) {
+  dkLives--; dkHammerUntil = 0; pulseVibro(150);
+  if (dkScore > dkHiScore) { dkHiScore = dkScore; prefs.begin("dionos", false); prefs.putInt("dkhi", dkHiScore); prefs.end(); }
+  dkState = (dkLives <= 0) ? 3 : 2;
+  dkStateUntil = now + 1500UL;
+}
+static void dkSpawnBarrel(uint32_t now) {
+  for (auto &b : dkBarrels) {
+    if (b.active) continue;
+    b.active = true; b.onLadder = false; b.ladderIdx = -1;
+    b.blue = (dkBarrelCount == 0 || (dkBarrelCount % 8) == 0);
+    b.x = 26.0f; b.y = dkGirderY(5, 26.0f) - 3.0f;
+    b.vx = 1.25f + min(0.8f, (dkLevel - 1) * 0.15f); b.vy = 0;
+    dkBarrelCount++;
+    dkNextBarrel = now + max(1200UL, 2400UL - (uint32_t)(dkLevel - 1) * 220UL);
+    break;
+  }
+}
+static void dkStep(uint32_t now) {
+  if (now - dkLastTick < 45) return;
+  dkLastTick = now;
+  if (dkState == 1) { if (now >= dkStateUntil) { dkLevel++; dkResetStage(false); } return; }
+  if (dkState == 2) { if (now >= dkStateUntil) dkResetStage(false); return; }
+  if (dkState == 3) return;
+  if ((now / 150) % 2 == 0 && dkBonus > 0) dkBonus = max(0, dkBonus - 10);
+
+  bool holdL = digitalRead(LEVER_L) == HIGH;
+  bool holdR = digitalRead(LEVER_R) == HIGH;
+  bool holdC = digitalRead(LEVER_PUSH) == HIGH;
+  bool hasHammer = (now < dkHammerUntil);
+
+  if (!dkOnLadder) {
+    if (holdL && !holdR) { dkPx -= 1.8f; dkFacingR = false; }
+    else if (holdR && !holdL) { dkPx += 1.8f; dkFacingR = true; }
+    dkPx = constrain(dkPx, 8.0f, 120.0f);
+  }
+
+  int nearLad = -1;
+  if (!hasHammer) {
+    for (int i = 0; i < 9; i++) {
+      if (DK_L[i].broken) continue;
+      if (fabsf(dkPx - DK_L[i].x) <= 5.0f && dkPy >= DK_L[i].yTop - 4 && dkPy <= DK_L[i].yBot + 4) { nearLad = i; break; }
+    }
+  }
+  if (dkOnLadder) {
+    if (holdC) {
+      dkPy -= 1.7f;
+      if (nearLad >= 0 && dkPy <= DK_L[nearLad].yTop) { dkPy = DK_L[nearLad].yTop; dkOnLadder = false; dkOnGround = true; }
+    } else if (holdL || holdR) dkOnLadder = false;
+  } else if (nearLad >= 0 && holdC && dkOnGround) {
+    dkPx = DK_L[nearLad].x; dkOnLadder = true; dkOnGround = false; dkVy = 0;
+  } else if (dkOnGround && holdC) {
+    dkVy = -4.2f; dkOnGround = false; dkJumpScored = false; pulseVibro(15);
+  }
+
+  if (!dkOnLadder) {
+    dkVy += 0.48f; dkPy += dkVy;
+    int g = dkNearestGirder(dkPx, dkPy, 5.0f);
+    if (g >= 0 && dkVy >= 0) { dkPy = dkGirderY(g, dkPx); dkVy = 0; dkOnGround = true; }
+    if (dkPy > 125.0f) { dkDie(now); return; }
+  }
+
+  if (!hasHammer) {
+    for (auto &h : dkHammers) {
+      if (!h.taken && fabsf(dkPx - h.x) < 8 && fabsf(dkPy - 4 - h.y) < 10) {
+        h.taken = true; dkHammerUntil = now + 7000UL; pulseVibro(60);
+      }
+    }
+  }
+
+  if (dkPy <= 32.0f && dkPx >= 48.0f && dkPx <= 74.0f) {
+    dkScore += dkBonus;
+    if (dkScore > dkHiScore) { dkHiScore = dkScore; prefs.begin("dionos", false); prefs.putInt("dkhi", dkHiScore); prefs.end(); }
+    pulseVibro(90); dkState = 1; dkStateUntil = now + 1800UL; return;
+  }
+
+  if (now >= dkNextBarrel) dkSpawnBarrel(now);
+
+  for (auto &b : dkBarrels) {
+    if (!b.active) continue;
+    if (b.onLadder) {
+      b.y += 1.6f;
+      if (b.y >= DK_L[b.ladderIdx].yBot - 2) { b.onLadder = false; b.vx = -b.vx; }
+    } else {
+      b.x += b.vx;
+      int g = dkNearestGirder(b.x, b.y + 3.0f, 6.0f);
+      if (g >= 0) {
+        b.y = dkGirderY(g, b.x) - 3.0f;
+        b.vx = (g % 2 == 1 ? 1.0f : -1.0f) * fabsf(b.vx);
+        if (g > 0 && (esp_random() % 18) == 0) {
+          for (int li = 0; li < 9; li++) {
+            if (fabsf(b.x - DK_L[li].x) < 4.0f && fabsf(b.y + 3.0f - DK_L[li].yTop) < 8.0f) {
+              b.onLadder = true; b.ladderIdx = li; b.x = DK_L[li].x; break;
+            }
+          }
+        }
+      } else b.y += 2.2f;
+      if (b.x < 14 && b.y > 112) {
+        if (b.blue) for (auto &f : dkFires) if (!f.active) { f.active = true; f.x = 18; f.y = 112; f.vx = 0.85f; f.nextTurn = now + 1500; break; }
+        b.active = false; continue;
+      }
+      if (b.x < 2 || b.x > 126 || b.y > 126) { b.active = false; continue; }
+    }
+    float dx = fabsf(b.x - dkPx), dy = fabsf(b.y - (dkPy - 4));
+    if (dx < 6.5f && dy < 6.5f) {
+      if (hasHammer) { b.active = false; dkScore += 300; pulseVibro(40); }
+      else { dkDie(now); return; }
+    } else if (!dkOnGround && !dkJumpScored && dx < 6.0f && b.y > dkPy - 2 && b.y < dkPy + 18) {
+      dkScore += 100; dkJumpScored = true;
+    }
+  }
+
+  for (auto &f : dkFires) {
+    if (!f.active) continue;
+    f.x += f.vx;
+    int g = dkNearestGirder(f.x, f.y + 3.0f, 6.0f);
+    if (g >= 0) f.y = dkGirderY(g, f.x) - 3.0f;
+    if (f.x < 10 || f.x > 118 || now >= f.nextTurn) { f.vx = -f.vx; f.nextTurn = now + 1200 + (esp_random() % 1800); }
+    if (fabsf(f.x - dkPx) < 6.5f && fabsf(f.y - (dkPy - 4)) < 6.5f) {
+      if (hasHammer) { f.active = false; dkScore += 300; pulseVibro(40); }
+      else { dkDie(now); return; }
+    }
+  }
+}
+static void drawDk(uint32_t now) {
+  gfx->fillScreen(BG);
+  gfx->setTextSize(1); gfx->setTextColor(WHITE, BG); gfx->setCursor(2, 2); gfx->print("1UP");
+  gfx->setTextColor(DK_YELLOW, BG); gfx->setCursor(22, 2); gfx->print(dkScore);
+  gfx->setTextColor(CYAN, BG); gfx->setCursor(62, 2); gfx->print("HI");
+  gfx->setTextColor(WHITE, BG); gfx->setCursor(76, 2); gfx->print(dkHiScore);
+  gfx->setTextColor(DK_RED, BG); gfx->setCursor(108, 2); gfx->print(dkLives);
+
+  for (int g = 0; g < 6; g++) {
+    gfx->drawLine(DK_G[g].x0, (int)DK_G[g].yL, DK_G[g].x1, (int)DK_G[g].yR, DK_RED);
+    gfx->drawLine(DK_G[g].x0, (int)DK_G[g].yL + 2, DK_G[g].x1, (int)DK_G[g].yR + 2, DK_RED);
+    for (int x = DK_G[g].x0; x < DK_G[g].x1; x += 6) gfx->drawPixel(x, (int)dkGirderY(g, x) + 1, DK_PINK);
+  }
+  for (auto &l : DK_L) {
+    if (l.broken) {
+      gfx->drawFastVLine(l.x - 2, l.yTop, 5, CYAN); gfx->drawFastVLine(l.x + 2, l.yTop, 5, CYAN);
+      gfx->drawFastVLine(l.x - 2, l.yBot - 5, 5, CYAN); gfx->drawFastVLine(l.x + 2, l.yBot - 5, 5, CYAN);
+    } else {
+      gfx->drawFastVLine(l.x - 2, l.yTop, l.yBot - l.yTop, CYAN);
+      gfx->drawFastVLine(l.x + 2, l.yTop, l.yBot - l.yTop, CYAN);
+      for (int y = l.yTop + 2; y < l.yBot; y += 4) gfx->drawFastHLine(l.x - 2, y, 5, CYAN);
+    }
+  }
+  gfx->fillRect(6, 108, 9, 12, DK_BLUE); gfx->drawFastHLine(6, 111, 9, WHITE);
+  if ((now / 150) % 2 == 0) gfx->fillTriangle(7, 108, 10, 102, 13, 108, AMBER);
+
+  gfx->fillRoundRect(10, 16, 14, 15, 3, DK_BROWN);
+  gfx->fillRect(13, 19, 8, 5, AMBER);
+  gfx->fillRect(12, 13, 10, 4, DK_BROWN);
+  gfx->fillRect(54, 18, 6, 10, DK_PINK);
+  gfx->fillCircle(57, 16, 3, WHITE);
+
+  for (auto &h : dkHammers) if (!h.taken) { gfx->fillRect(h.x - 2, h.y - 2, 5, 3, DK_YELLOW); gfx->drawFastVLine(h.x, h.y + 1, 5, WHITE); }
+  for (auto &b : dkBarrels) if (b.active) gfx->fillCircle((int)b.x, (int)b.y, 3, b.blue ? DK_BLUE : AMBER);
+  for (auto &f : dkFires) if (f.active) gfx->fillCircle((int)f.x, (int)f.y, 3, (now / 100) % 2 ? DK_RED : DK_YELLOW);
+
+  int mx = (int)dkPx, my = (int)dkPy;
+  gfx->fillRect(mx - 2, my - 8, 5, 3, DK_RED);
+  gfx->fillRect(mx - 2, my - 5, 5, 3, WHITE);
+  gfx->fillRect(mx - 3, my - 3, 6, 3, DK_BLUE);
+  if (now < dkHammerUntil) {
+    int hx = dkFacingR ? mx + 5 : mx - 8;
+    int hy = ((now / 120) % 2 == 0) ? my - 10 : my - 5;
+    gfx->fillRect(hx, hy, 4, 4, DK_YELLOW);
+  }
+
+  if (dkState == 1) centre(58, 1, DK_YELLOW, "STAGE CLEAR!");
+  else if (dkState == 2) centre(58, 1, WARN, "OOPS!");
+  else if (dkState == 3) { centre(52, 1, WARN, "GAME OVER"); centre(66, 1, WHITE, "CLK: RETRY"); }
+}
+
 static void runRfToolById(int id) {
   rfHoverCur = -1; rfDetailActive = false; mode = M_RF_RUN;
   if (id == 0) runWifiScan(); else if (id == 1) runBleScan(); else if (id == 2) { lastRadarScanAt = 0; if (scans.empty()) runBleScan(); }
@@ -1144,13 +1381,14 @@ static void openAppById(int id) {
   static const Mode adest[] = {
     M_CALC,M_SUBNET,M_HEX,M_FLASH,M_QR,M_POMO,M_AGENDA,M_CAMERA,M_BATGRAPH,M_TOTP,M_PASSGEN,
     M_DICE,M_METRO,M_MORSE,M_MOON,M_NAV,M_LEDTEST,M_UNIT,M_RESIST,M_SIMON,M_BREATH,
-    M_CROWD,M_REACT,M_SOS,M_GEIGER,M_PARTY
+    M_CROWD,M_REACT,M_SOS,M_GEIGER,M_PARTY,M_DK
   };
   if (id == 3 || id == 23) { ledcDetach(TFT_BL); ledcAttach(TFT_BL, 5000, 8); ledcWrite(TFT_BL, 0); }
   if (id == 16 || id == 23 || id == 25) ledsPwmInit();
   if (id == 20) breathStart = 0;
   if (id == 19) { simonPhase = 0; simonLit = -1; }
   if (id == 22) reactState = 0;
+  if (id == 26) dkStartNewGame();
   appHoverCur = -1; mode = adest[id];
 }
 
@@ -1268,7 +1506,7 @@ static void ledUpdate(uint32_t now) {
     return;
   }
   if (now < ledPreviewUntil) { applyNotifyLeds(true, true, true, true); return; }
-  if (mode == M_LEDTEST || mode == M_FLASH || mode == M_SIMON || mode == M_BREATH || mode == M_METRO || mode == M_SOS || mode == M_PARTY) return;
+  if (mode == M_LEDTEST || mode == M_FLASH || mode == M_SIMON || mode == M_BREATH || mode == M_METRO || mode == M_SOS || mode == M_PARTY || mode == M_DK) return;
   bool usb = digitalRead(USB_DETECT) == HIGH && battVolts() > 4.10f; int pct = battPct(battVolts());
   bool r = false, g = false, b = false, br = false; uint32_t ph = now % 2000;
   if (ringing || mode == M_CALL) { bool on = (now % 500) < 250; r = on; br = !on; }
@@ -1398,6 +1636,7 @@ static void render(uint32_t now) {
     centre(104, 1, BRIGHT, otaBusy ? "DO NOT UNPLUG" : "CLK:START BACK:EX");
     cachedMode = mode; uiDirty = false; return;
   }
+  if (mode == M_DK) { dkStep(now); drawDk(now); cachedMode = mode; uiDirty = false; return; }
   if (mode == M_WATCH) { drawWatch(t, vbat, now); return; }
   if (mode == M_MENU)  { drawList("MENU", MENU, countOf(MENU), menuCur, 22, 11); drawScrollbar(countOf(MENU), 9, 0); return; }
   if (mode == M_CLOCKS){ drawList("CLOCKS", CLOCKS, countOf(CLOCKS), clockCur, 36, 22); return; }
@@ -1743,7 +1982,7 @@ void loop() {
 
   uint32_t activeTimeout = AUTO_OFF[autoOffIdx];
   if (isAppOrRfMode(mode)) { uint32_t appFloor = APP_SLEEP_MS[appSleepIdx]; if (appFloor == 0) activeTimeout = 0; else if (activeTimeout == 0 || appFloor > activeTimeout) activeTimeout = appFloor; }
-  if (!ringing && mode != M_CHARGE && mode != M_SOS && mode != M_PARTY && mode != M_OTA && !screenSleeping && activeTimeout && now - lastActivity >= activeTimeout) backlight(false);
+  if (!ringing && mode != M_CHARGE && mode != M_SOS && mode != M_PARTY && mode != M_DK && mode != M_OTA && !screenSleeping && activeTimeout && now - lastActivity >= activeTimeout) backlight(false);
 
   bool rep = false;
   for (int dir = 0; dir < 2; dir++) {
@@ -1812,6 +2051,7 @@ void loop() {
           else if (reactState == 2) { reactResultMs = now - reactGoAt; if (reactResultMs < reactBestMs) { reactBestMs = reactResultMs; savePrefs(); } reactState = 3; }
           break;
         case M_SOS: sosStrobe = !sosStrobe; break;
+        case M_DK: if (dkState == 3) dkStartNewGame(); break;
         case M_OTA: runGitHubOta(); break;
         case M_LEDTEST: ledBright = wrap(ledBright + 1, 3); savePrefs(); break;
         case M_CAMERA: sendGb("{\"t\":\"camera\",\"n\":\"shutter\"}"); sendGb("{\"t\":\"cam\",\"action\":\"photo\"}"); sendGb("cam"); camFlashUntil = now + 220; pulseVibro(45); break;
@@ -1868,7 +2108,7 @@ void loop() {
       else if (mode == M_WIFI_PICK || mode == M_WIFI_SAVED) mode = M_OPTIONS;
       else if (mode == M_REPLY) mode = M_ALERTS;
       else if (mode == M_FLASH || mode == M_SOS) { backlight(true); allLedsOff(); mode = M_APPS; appHoverSince = now; appHoverCur = appCur; appDescActive = false; }
-      else if (mode == M_CALC || mode == M_SUBNET || mode == M_HEX || mode == M_QR || mode == M_POMO || mode == M_AGENDA || mode == M_CAMERA || mode == M_BATGRAPH || mode == M_TOTP || mode == M_PASSGEN || mode == M_DICE || mode == M_METRO || mode == M_MORSE || mode == M_MOON || mode == M_NAV || mode == M_LEDTEST || mode == M_UNIT || mode == M_RESIST || mode == M_SIMON || mode == M_BREATH || mode == M_CROWD || mode == M_REACT || mode == M_GEIGER || mode == M_PARTY) { metroRun = false; probeTopLedsDigital(0, false); allLedsOff(); morseQuiz = false; mode = M_APPS; appHoverSince = now; appHoverCur = appCur; appDescActive = false; }
+      else if (mode == M_CALC || mode == M_SUBNET || mode == M_HEX || mode == M_QR || mode == M_POMO || mode == M_AGENDA || mode == M_CAMERA || mode == M_BATGRAPH || mode == M_TOTP || mode == M_PASSGEN || mode == M_DICE || mode == M_METRO || mode == M_MORSE || mode == M_MOON || mode == M_NAV || mode == M_LEDTEST || mode == M_UNIT || mode == M_RESIST || mode == M_SIMON || mode == M_BREATH || mode == M_CROWD || mode == M_REACT || mode == M_GEIGER || mode == M_PARTY || mode == M_DK) { metroRun = false; probeTopLedsDigital(0, false); allLedsOff(); morseQuiz = false; mode = M_APPS; appHoverSince = now; appHoverCur = appCur; appDescActive = false; }
       else if (mode == M_APPS) mode = M_APP_CAT;
       else if (mode == M_RF_RUN) { if (wifiCloneActive) stopWiFiClone(); mode = M_RF_MENU; rfHoverSince = now; rfHoverCur = rfCur; rfDescScroll = -1; rfDescActive = false; setLeds(0); }
       else if (mode == M_RF_MENU) mode = M_RF_CAT;
