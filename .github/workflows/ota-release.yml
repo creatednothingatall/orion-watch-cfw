@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -47,10 +49,33 @@ jobs:
       - name: Stage firmware.bin
         run: cp .pio/build/orion_s3/firmware.bin firmware.bin
 
+      - name: Build release notes
+        run: |
+          git fetch --tags --prune --depth=0 || true
+          PREV_TAG=$(git tag --sort=-creatordate | grep -v "^${GITHUB_REF_NAME}$" | head -n 1 || true)
+          {
+            echo "## Changes"
+            if [ -n "$PREV_TAG" ]; then
+              git log --no-merges --pretty=format:"- %s (%h)" "${PREV_TAG}..HEAD" || true
+            else
+              git log -n 20 --no-merges --pretty=format:"- %s (%h)" || true
+            fi
+            VER="${GITHUB_REF_NAME#v}"
+            if [ -f CHANGELOG.md ]; then
+              NOTES=$(awk "/^## \\[?${VER}\\]?/{flag=1; next} /^## /{flag=0} flag" CHANGELOG.md)
+              if [ -n "$NOTES" ]; then
+                echo ""
+                echo "## Highlights"
+                echo "$NOTES"
+              fi
+            fi
+          } > release_notes.md
+          cat release_notes.md
+
       - name: Publish GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
             firmware.bin
             firmware-merged.bin
-          generate_release_notes: true
+          body_path: release_notes.md
