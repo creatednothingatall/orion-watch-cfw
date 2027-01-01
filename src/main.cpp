@@ -1,4 +1,4 @@
-// DIONOS - Orion Watch CFW v6.0.8
+// DIONOS - Orion Watch CFW v6.0.9
 // Keeps v5.1.5 hardware/power safety: LEDC PWM on {6, 1, 4}, IO45/IO33 digital probes,
 // 1800ms hold-BTN_BACK shutdown, POWEROFF untouched in setup(), battCal 4.30f.
 #include <Arduino.h>
@@ -30,11 +30,12 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "6.0.8"
+#define FW_VERSION "6.0.9"
 #endif
 
+// Native RGB565 byte order for Arduino_Canvas -> ST7735 flush on Orion Watch.
 #ifndef DIONOS_SWAP_RGB565
-#define DIONOS_SWAP_RGB565 1
+#define DIONOS_SWAP_RGB565 0
 #endif
 
 static constexpr uint16_t packRgb565(uint8_t r, uint8_t g, uint8_t b) {
@@ -541,12 +542,12 @@ static void drawList(const char *title, const char *const *items, int n, int cur
 }
 
 static void drawSecondsGauge60(struct tm *t, uint32_t now, int yCenter) {
-  const int cx = 64, rOuter = 11, rInner = 6;
+  const int cx = 64, rOuter = 9, rInner = 5;
   float frac = (t && t->tm_year >= 70)
     ? ((t->tm_sec + ((now % 1000UL) / 1000.0f)) / 60.0f)
     : ((float)(now % 60000UL) / 60000.0f);
   float sweep = frac * 6.2831853f;
-  gfx->fillRect(20, yCenter - 13, 88, 26, BG);
+  gfx->fillRect(20, yCenter - 11, 88, 22, BG);
   for (int i = 0; i < 12; i++) {
     float a = (i * 0.52359877f) - 1.5707963f;
     gfx->drawLine(cx + (int)lroundf(cosf(a) * rInner), yCenter + (int)lroundf(sinf(a) * rInner),
@@ -558,7 +559,7 @@ static void drawSecondsGauge60(struct tm *t, uint32_t now, int yCenter) {
   char sb[8];
   int secVal = (t && t->tm_year >= 70) ? t->tm_sec : (int)((now / 1000UL) % 60UL);
   snprintf(sb, sizeof(sb), "%02d", secVal);
-  gfx->setTextSize(1); gfx->setTextColor(BRIGHT); gfx->setCursor(cx + 18, yCenter - 4); gfx->print(sb);
+  gfx->setTextSize(1); gfx->setTextColor(BRIGHT); gfx->setCursor(cx + 16, yCenter - 4); gfx->print(sb);
 }
 
 static void statIcons(uint32_t now) {
@@ -587,21 +588,21 @@ static void statIcons(uint32_t now) {
 }
 
 static void weatherBand(int y) {
-  gfx->fillRect(10, y, 108, 12, BG);
-  if (wxTempC != 999) { char b[22]; snprintf(b, sizeof(b), "%dC %s", wxTempC, wxCond.substring(0, 9).c_str()); centre(y + 2, 1, px565(AMBER), b); }
-  else centre(y + 2, 1, MID, "--C  NO WX");
+  gfx->fillRect(10, y, 108, 11, BG);
+  if (wxTempC != 999) { char b[22]; snprintf(b, sizeof(b), "%dC %s", wxTempC, wxCond.substring(0, 9).c_str()); centre(y + 1, 1, px565(AMBER), b); }
+  else centre(y + 1, 1, MID, "--C  NO WX");
 }
 
 static void lowerBatteryBar(int pct) {
   bool charging = digitalRead(CHRG_IN) == LOW;
   uint16_t batCol = charging ? RING_COL : pct <= 15 ? px565(WARN) : pct <= 30 ? px565(AMBER) : BRIGHT;
-  gfx->fillRect(14, 98, 100, 20, BG);
-  gfx->fillRoundRect(16, 100, 96, 16, 3, CARD_BG);
-  gfx->drawRoundRect(16, 100, 96, 16, 3, RING_COL);
+  gfx->fillRect(14, 100, 100, 19, BG);
+  gfx->fillRoundRect(16, 101, 96, 16, 3, CARD_BG);
+  gfx->drawRoundRect(16, 101, 96, 16, 3, RING_COL);
   int bw = constrain((pct * 92) / 100, pct > 0 ? 3 : 0, 92);
-  if (bw) gfx->fillRoundRect(18, 102, bw, 12, 2, DIM);
+  if (bw) gfx->fillRoundRect(18, 103, bw, 12, 2, DIM);
   char bb[18]; snprintf(bb, sizeof(bb), charging ? "CHG %d%%" : "BAT %d%%", pct);
-  centre(104, 1, batCol, bb);
+  centre(105, 1, batCol, bb);
 }
 
 static void drawWatch(struct tm *t, float vbat, uint32_t now) {
@@ -623,23 +624,23 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
     static const char *MONTHS[] = {"JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"};
     int hr = (t && t->tm_year >= 70) ? t->tm_hour : 0, mn = (t && t->tm_year >= 70) ? t->tm_min : 0;
     char hb[4], mb[4]; snprintf(hb, sizeof(hb), "%02d", hr); snprintf(mb, sizeof(mb), "%02d", mn);
-    gfx->fillRect(10, 22, 108, 28, BG);
+    gfx->fillRect(10, 21, 108, 27, BG);
     gfx->setTextWrap(false); gfx->setTextSize(3);
-    gfx->setTextColor(WHITE); gfx->setCursor(13, 25); gfx->print(hb);
-    gfx->setTextColor(WHITE); gfx->setCursor(76, 25); gfx->print(mb);
+    gfx->setTextColor(WHITE); gfx->setCursor(13, 24); gfx->print(hb);
+    gfx->setTextColor(WHITE); gfx->setCursor(76, 24); gfx->print(mb);
     lastColon = !colonOn;
     if (t) lastMin = t->tm_min;
     int wday = (t && t->tm_year >= 70) ? (t->tm_wday % 7) : 0, mday = (t && t->tm_year >= 70) ? t->tm_mday : 1;
-    int mon = (t && t->tm_year >= 70) ? (t->tm_mon % 12) : 0, yr = (t && t->tm_year >= 70) ? (t->tm_year + 1900) : 2026;
+    int mon = (t && t->tm_year >= 70) ? (t->tm_mon % 12) : 0, yr = (t && t->tm_year >= 70) ? (t->tm_year + 1900) : 2027;
     char d1[24]; snprintf(d1, sizeof(d1), "%s %02d %s %04d", DAYS[wday], mday, MONTHS[mon], yr);
-    gfx->fillRect(10, 52, 108, 12, BG); centre(53, 1, BRIGHT, d1);
+    gfx->fillRect(10, 50, 108, 11, BG); centre(51, 1, BRIGHT, d1);
   }
   if (full || colonOn != lastColon) {
-    gfx->fillRect(54, 24, 18, 26, BG);
-    if (colonOn) { gfx->setTextSize(3); gfx->setTextColor(RING_COL); gfx->setCursor(55, 25); gfx->print(":"); }
+    gfx->fillRect(54, 23, 18, 26, BG);
+    if (colonOn) { gfx->setTextSize(3); gfx->setTextColor(RING_COL); gfx->setCursor(55, 24); gfx->print(":"); }
     lastColon = colonOn;
   }
-  if (full || (now - lastGaugeMs >= 100UL)) { drawSecondsGauge60(t, now, 78); lastGaugeMs = now; }
+  if (full || (now - lastGaugeMs >= 100UL)) { drawSecondsGauge60(t, now, 73); lastGaugeMs = now; }
   if (full || now - lastAnim >= 250) { animPhase += 0.35f; weatherBand(87); lastAnim = now; }
   if (full || pct != lastPct || iconKey != lastIconKey) { lowerBatteryBar(pct); lastPct = pct; }
   cachedMode = M_WATCH; cachedVolts = vbat; uiDirty = false;
