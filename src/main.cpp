@@ -1,11 +1,14 @@
 // DIONOS - Orion Watch CFW v6.1.6
-// Built on v6.1.3 baseline:
-// - Alerts history cycling (alerts[0..2]) in M_ALERTS via L/R
-// - DND mode + 12h/24h clock toggles in OPTIONS & Preferences
-// - Jog-wheel CLK debounce guard after L/R movement (180ms)
-// - BLE weather lat/lon used in M_MOON sunrise/sunset math
-// - QR Wi-Fi toggle between share QR and phone-assisted setup QR
-// - Safe deep-sleep shutdown (avoids GPIO 21 latch/reboot trap)
+// What's changed:
+// - Fixed white screen when waking from sleep (panel sleep-out timing + forced redraw)
+// - Fixed charger screen trap: countdown now sleeps, BACK/click leaves and stays out, charge pin debounced
+// - Menu descriptions now scroll inside the border instead of spilling over it
+// - Wi-Fi tools connect properly: clears promiscuous/AP state left by sniff tools, retries, reports why it failed
+// - Battery percentage fixed below 3.30V (3.19V no longer reads 0%) and can climb back up
+// - Calculator rebuilt as a Pip-Boy terminal with scanlines and proper keys
+// - Dice and coin split into separate apps, both animated
+// - Dice supports 1-4 dice (L/R to set, CLK to roll) with a total
+// - Dice was unreachable in the menus, now in STRESS & BODY next to COIN FLIP
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
