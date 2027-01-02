@@ -1,6 +1,5 @@
 // DIONOS - Orion Watch CFW v6.2.0
 // What's changed:
-// - Menu ghosting fixed: lists fully redraw instead of patching rows
 // - RGB green/blue were swapped: G is IO34, B is IO4 (police app
 //   was flashing green instead of blue)
 #include <Arduino.h>
@@ -15,7 +14,6 @@
 #include <WiFiUdp.h>
 #include <Wire.h>
 #include <esp_sleep.h>
-#include <esp_timer.h>
 #include <esp_sntp.h>
 #include <esp_wifi.h>
 #include <esp_system.h>
@@ -50,7 +48,7 @@ static constexpr int CHRG_IN = 37;
 static constexpr int VIBRO = 41;
 static constexpr int LEVER_R = 38, LEVER_PUSH = 39, LEVER_L = 40;
 static constexpr int LED_PINS[4] = {6, 48, 47, 45};
-static constexpr int RGB_PINS[3] = {1, 34, 4} // G/B swapped vs schematic, confirmed on hardware;
+static constexpr int RGB_PINS[3] = {1, 34, 4}; // G/B swapped vs schematic, confirmed on hardware
 static constexpr uint8_t RTC_ADDR = 0x51;
 
 #define SVC_UUID "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
@@ -684,13 +682,13 @@ static void menuRow(int y, int h, uint16_t col, const String &txt, bool sel, int
     gfx->drawFastHLine(6, y - 2 + h - 1, 6, NEON_ORANGE);
   }
   int textX = 14;
-  if (iconKind >= 0) { drawCatIcon(9, y - 2, iconKind, sel ? NEON_ORANGE : MID); textX = 22; }
+  if (iconKind >= 0) { drawCatIcon(9, y - 1, iconKind, sel ? NEON_ORANGE : MID); textX = 22; }
   gfx->setTextSize(1); gfx->setTextColor(col, bg);
   gfx->setCursor(textX, y); gfx->print(txt);
 }
 
 static void drawList(const char *title, const char *const *items, int n, int cursor, int y0, int step, bool icons = true) {
-  bool entering = true; // full redraw: partial row updates left ghost brackets/icons
+  bool entering = cachedMode != mode;
   auto row = [&](int i) { menuRow(y0 + i * step, step - 1, i == cursor ? NEON_ORANGE : BRIGHT, String(items[i]), i == cursor, icons ? i : -1); };
   if (entering) { frame(title); for (int i = 0; i < n; i++) row(i); }
   else if (cursor != cachedCursor) { if (cachedCursor >= 0) row(cachedCursor); row(cursor); }
@@ -1725,7 +1723,7 @@ static void render(uint32_t now) {
       auto drawRow = [&](int i) { int id = APP_CAT_ITEMS[appCatCur][i]; menuRow(23 + (i - start) * 11, 10, i == appCatIdx ? NEON_ORANGE : BRIGHT, String(APPS[id]), i == appCatIdx, id % 9); };
       if (cachedMode != mode) { frame(APP_CATS[appCatCur]); lastStart = -1; cachedCursor = -1; wasDesc = false; }
       if (wasDesc) { gfx->fillRect(5, 21, 118, 100, BG); lastStart = -1; cachedCursor = -1; }
-      if (true) { gfx->fillRect(5, 21, 118, 100, BG); for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i); lastStart = start; cachedCursor = appCatIdx; }
+      if (start != lastStart) { gfx->fillRect(5, 21, 118, 100, BG); for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i); lastStart = start; cachedCursor = appCatIdx; }
       else if (appCatIdx != cachedCursor) { if (cachedCursor >= start && cachedCursor < start + vis) drawRow(cachedCursor); drawRow(appCatIdx); cachedCursor = appCatIdx; }
       drawScrollbar(total, vis, start); cachedMode = mode; uiDirty = false; return;
     }
@@ -1747,7 +1745,7 @@ static void render(uint32_t now) {
     static int lastStart = -1; const int total = 14, vis = 7; int start = constrain(optCur - 3, 0, total - vis);
     bool entering = cachedMode != mode;
     if (entering) { frame("OPTIONS"); lastStart = -1; cachedCursor = -1; }
-    if (true) {
+    if (entering || key != cachedStateKey || start != lastStart) {
       gfx->fillRect(5, 21, 118, 100, BG);
       for (int r = 0; r < vis; r++) { int idx = start + r; menuRow(25 + r * 13, 11, idx == 12 ? WARN : idx == optCur ? NEON_ORANGE : BRIGHT, lines[idx], idx == optCur, idx % 9); }
       drawScrollbar(total, vis, start); lastStart = start; cachedCursor = optCur; cachedStateKey = key;
@@ -1780,7 +1778,7 @@ static void render(uint32_t now) {
       auto drawRow = [&](int i) { int id = RF_CAT_ITEMS[rfCatCur][i]; menuRow(23 + (i - start) * 11, 10, i == rfCatIdx ? NEON_ORANGE : BRIGHT, String(RF[id]), i == rfCatIdx, id % 9); };
       if (cachedMode != mode) { frame(RF_CATS[rfCatCur]); lastStart = -1; cachedCursor = -1; wasDesc = false; }
       if (wasDesc) { gfx->fillRect(5, 21, 118, 100, BG); lastStart = -1; cachedCursor = -1; }
-      if (true) { gfx->fillRect(5, 21, 118, 100, BG); for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i); lastStart = start; cachedCursor = rfCatIdx; }
+      if (start != lastStart) { gfx->fillRect(5, 21, 118, 100, BG); for (int i = 0; i < vis && start + i < total; i++) drawRow(start + i); lastStart = start; cachedCursor = rfCatIdx; }
       else if (rfCatIdx != cachedCursor) { if (cachedCursor >= start && cachedCursor < start + vis) drawRow(cachedCursor); drawRow(rfCatIdx); cachedCursor = rfCatIdx; }
       drawScrollbar(total, vis, start); cachedMode = mode; uiDirty = false; return;
     }
