@@ -1,16 +1,11 @@
-// DIONOS - Orion Watch CFW v6.4.0
+// DIONOS - Orion Watch CFW v6.4.1
 // What's changed:
-// - New terminal watchface: date centred over segmented time, ECG
-//   link waveform (flatlines amber when phone link drops), blinking
-//   colon, connection icons, weather icon, small battery bar
-// - Menus regrouped: dice+coin together in GAMES & CHANCE, duplicate
-//   app entries removed, RF tools reordered, main menu reordered
-// - Quick settings: BACK on watchface (brightness/torch/DND/find
-//   phone/radios off/sys info)
-// - Leaving an RF tool now turns Wi-Fi/promiscuous mode off
-// - Low battery guard blocks Wi-Fi-heavy tools under 10%
-// - Loop watchdog enabled so a hang reboots instead of white-screen
-// - SYS INFO page 2 shows OTA status and last reset reason
+// - Watchface: orange corner cursors removed
+// - Bluetooth/Wi-Fi icons now proper blue, phone icon white
+// - Time is now 3D layered 80s-logo style with scanlines through it
+// - Weather text fits in full, scrolls if the condition is long
+// - ECG pulse and colon now run in sync with the actual seconds
+// - Date bolder, battery redrawn as segmented blocks
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -43,7 +38,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "6.4.0"
+#define FW_VERSION "6.4.1"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -1588,20 +1583,15 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
   gfx->fillScreen(BG);
   // faint frame, amber corner ticks
   gfx->drawRect(3, 3, 122, 122, DIM);
-  const int cx4[4] = {3, 124, 3, 124}, cy4[4] = {3, 3, 124, 124};
-  for (int i = 0; i < 4; i++) {
-    int dx = cx4[i] < 64 ? 1 : -1, dy = cy4[i] < 64 ? 1 : -1;
-    gfx->drawFastHLine(dx > 0 ? cx4[i] : cx4[i] - 9, cy4[i], 10, AMBER);
-    gfx->drawFastVLine(cx4[i], dy > 0 ? cy4[i] : cy4[i] - 9, 10, AMBER);
-  }
   // connection icons: bluetooth left, phone + wifi right (dim = off)
-  uint16_t btCol = bleConn ? BRIGHT : DIM;
+  uint16_t btCol = bleConn ? 0x2D9F : 0x2104; // bluetooth blue / dark grey
+  uint16_t phCol = bleConn ? WHITE : 0x2104;
   gfx->drawFastVLine(12, 6, 15, btCol);
   gfx->drawLine(12, 6, 18, 9, btCol); gfx->drawLine(18, 9, 12, 13, btCol);
   gfx->drawLine(12, 13, 18, 17, btCol); gfx->drawLine(18, 17, 12, 20, btCol);
   gfx->drawLine(9, 9, 15, 17, btCol); gfx->drawLine(9, 17, 15, 9, btCol);
-  gfx->drawRect(102, 5, 8, 14, btCol); gfx->drawPixel(105, 16, btCol);
-  uint16_t wfCol = (WiFi.status() == WL_CONNECTED) ? BRIGHT : DIM;
+  gfx->drawRect(102, 5, 8, 14, phCol); gfx->drawPixel(105, 16, phCol);
+  uint16_t wfCol = (WiFi.status() == WL_CONNECTED) ? 0x2D9F : 0x2104; // wifi blue / dark grey
   for (int r = 3; r <= 9; r += 3) {
     gfx->drawLine(119 - r, 16 - r / 2, 119, 16 - r, wfCol);
     gfx->drawLine(119, 16 - r, 119 + r, 16 - r / 2, wfCol);
@@ -1610,19 +1600,30 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
   // day/date centred over the time
   char db[24]; snprintf(db, sizeof(db), "%s %02d %s", DAYS[ok ? t->tm_wday % 7 : 0],
                          ok ? t->tm_mday : 1, MONS[ok ? t->tm_mon % 12 : 0]);
-  centre(8, 1, MID, db);
+  { int dx = 64 - (int)strlen(db) * 3; gfx->setTextSize(1); gfx->setTextColor(BRIGHT, BG);
+    gfx->setCursor(dx, 8); gfx->print(db); gfx->setCursor(dx + 1, 8); gfx->print(db); }
   int dh = use12h ? (hr % 12 ? hr % 12 : 12) : hr;
-  segDigit(14, 26, 21, 40, dh / 10, BRIGHT, DIM);
-  segDigit(39, 26, 21, 40, dh % 10, BRIGHT, DIM);
-  if ((now / 500) % 2) { gfx->fillRect(62, 38, 4, 4, AMBER); gfx->fillRect(62, 52, 4, 4, AMBER); }
-  segDigit(69, 26, 21, 40, mn / 10, BRIGHT, DIM);
-  segDigit(94, 26, 21, 40, mn % 10, BRIGHT, DIM);
+  struct timeval tv; gettimeofday(&tv, nullptr);
+  float secFrac = ok ? tv.tv_usec / 1000000.0f : (now % 1000) / 1000.0f;
+  // 3D 80s logo time: purple/magenta/orange extrusion layers, bright face
+  const int digs[4] = {dh / 10, dh % 10, mn / 10, mn % 10};
+  const int digX[4] = {14, 39, 69, 94};
+  const uint16_t layers[3] = {0x8010, 0xF81F, 0xFA20};
+  for (int L = 2; L >= 0; L--)
+    for (int i = 0; i < 4; i++)
+      segDigit(digX[i] + L + 1, 26 + L + 1, 21, 40, digs[i], layers[L], BG);
+  for (int i = 0; i < 4; i++) segDigit(digX[i], 26, 21, 40, digs[i], BRIGHT, DIM);
+  if (secFrac < 0.5f) {
+    gfx->fillRect(64, 40, 4, 4, 0xF81F); gfx->fillRect(64, 54, 4, 4, 0xF81F);
+    gfx->fillRect(62, 38, 4, 4, AMBER); gfx->fillRect(62, 52, 4, 4, AMBER);
+  }
+  for (int y = 28; y < 69; y += 3) gfx->drawFastHLine(12, y, 108, BG); // scanlines
   for (int x = 14; x < 115; x += 10) gfx->drawFastHLine(x, 69, 5, DIM);
   // ECG link waveform: spike travels once a second, flat amber if link lost
   const int cy = 80;
   gfx->drawFastHLine(12, cy, 105, DIM);
   if (bleConn) {
-    float head = (now % 1000) / 1000.0f;
+    float head = secFrac; // spike lands as the seconds tick over
     int px = 12, py = cy;
     for (int x = 12; x <= 116; x++) {
       float u = (x - 12) / 104.0f, ph = u - head; if (ph < 0) ph += 1.0f;
@@ -1655,20 +1656,29 @@ static void drawWatch(struct tm *t, float vbat, uint32_t now) {
     else if (hasWx && cond.indexOf("snow") >= 0)
       for (int i = 0; i < 3; i++) gfx->fillRect(36 + i * 6, 111, 2, 2, WHITE);
   }
-  char wb[20];
+  char wb[40];
   if (hasWx) { String up = wxCond; up.toUpperCase();
-    snprintf(wb, sizeof(wb), "%dC %.5s%s", wxTempC, up.c_str(), staleWx ? "?" : ""); }
+    snprintf(wb, sizeof(wb), "%dC %s%s", wxTempC, up.c_str(), staleWx ? "?" : ""); }
   else snprintf(wb, sizeof(wb), "--C");
-  gfx->setTextSize(1); gfx->setTextColor(wxCol, BG); gfx->setCursor(56, 97); gfx->print(wb);
-  // small battery bar, centred
-  uint16_t batCol = pct <= 15 ? WARN : pct <= 30 ? AMBER : BRIGHT;
-  gfx->setTextColor(MID, BG); gfx->setCursor(28, 117); gfx->print("BAT");
-  gfx->drawRect(44, 116, 32, 5, DIM);
-  int bw = constrain(pct, 0, 100) * 30 / 100;
-  if (bw > 0) gfx->fillRect(45, 117, bw, 3, batCol);
-  gfx->fillRect(76, 117, 2, 3, MID);
+  gfx->setTextSize(1); gfx->setTextColor(wxCol, BG); gfx->setCursor(54, 97);
+  if ((int)strlen(wb) <= 11) gfx->print(wb);
+  else { // scroll long conditions instead of chopping them
+    String pad = String(wb) + "   "; int off = (now / 350) % pad.length();
+    gfx->print((pad.substring(off) + pad.substring(0, off)).substring(0, 11));
+  }
+  // battery: 10 segmented blocks + percent, bolt when charging
+  bool charging = digitalRead(CHRG_IN) == LOW;
+  uint16_t batCol = charging ? AMBER : pct <= 15 ? WARN : pct <= 30 ? AMBER : BRIGHT;
+  int lit = constrain((pct + 9) / 10, pct > 0 ? 1 : 0, 10);
+  for (int i = 0; i < 10; i++) {
+    int bx = 24 + i * 7;
+    if (i < lit) gfx->fillRect(bx, 116, 5, 7, batCol);
+    else gfx->drawRect(bx, 116, 5, 7, DIM);
+  }
   char pb[8]; snprintf(pb, sizeof(pb), "%d%%", pct);
-  gfx->setTextColor(MID, BG); gfx->setCursor(82, 117); gfx->print(pb);
+  gfx->setTextSize(1); gfx->setTextColor(batCol, BG); gfx->setCursor(96, 116); gfx->print(pb);
+  if (charging) { gfx->fillTriangle(18, 114, 13, 120, 16, 120, AMBER);
+                  gfx->fillTriangle(16, 119, 20, 119, 14, 125, AMBER); }
   cachedMode = M_WATCH; cachedVolts = vbat; uiDirty = false;
 }
 
