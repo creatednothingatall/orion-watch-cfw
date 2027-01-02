@@ -1,19 +1,7 @@
-// DIONOS - Orion Watch CFW v6.1.9
+// DIONOS - Orion Watch CFW v6.2.0
 // What's changed:
-// - Phone Wi-Fi setup: captive portal DNS so phone pops the page up itself,
-//   plus http:// shown on screen (https was loading nothing)
-// - Camera: Gadgetbridge has no camera command, so CLK opens the phone
-//   camera via intent, next CLK presses shutter (volume up)
-// - Metronome flashes all 5 LEDs on the beat
-// - Navigation draws a big direction arrow and real distance, no more
-//   generic Turn Alert text
-// - OTA asks before installing; if up to date any button goes back
-// - SLEEP NOW removed (white screen bug), hard reset sits with reboot
-// - All 5 LEDs used across apps: notify/ringing/charging meter/RF meter/
-//   Simon/breathing/SOS all light the full set
-// - New POLICE app in TOOLS & RF: backlight off, red/blue strobe at max
-// - Backlight LOW/MED/HIGH/MAX actually differ now (software PWM, IO36
-//   cannot do hardware PWM), OFF level removed
+// - RGB green/blue were swapped: G is IO34, B is IO4 (police app
+//   was flashing green instead of blue)
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -46,7 +34,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "6.1.9"
+#define FW_VERSION "6.2.0"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -60,7 +48,7 @@ static constexpr int CHRG_IN = 37;
 static constexpr int VIBRO = 41;
 static constexpr int LEVER_R = 38, LEVER_PUSH = 39, LEVER_L = 40;
 static constexpr int LED_PINS[4] = {6, 48, 47, 45};
-static constexpr int RGB_PINS[3] = {1, 4, 34};
+static constexpr int RGB_PINS[3] = {1, 34, 4} // G/B swapped vs schematic, confirmed on hardware;
 static constexpr uint8_t RTC_ADDR = 0x51;
 
 #define SVC_UUID "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
@@ -427,7 +415,7 @@ static void pulseVibro(uint16_t ms, bool allowInDnd) {
 static void vibroStop() { vibroWrite(false); vibroOffAt = 0; }
 
 static void ledsDetachOff() {
-  if (ledPwmAttached) { for (int p : {6, 48, 47, 45, 1, 4, 34}) ledcDetach(p); ledPwmAttached = false; }
+  if (ledPwmAttached) { for (int p : {6, 48, 47, 45, 1, 34, 4}) ledcDetach(p); ledPwmAttached = false; }
   for (int p : LED_PINS) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
   for (int p : RGB_PINS) { pinMode(p, OUTPUT); digitalWrite(p, HIGH); }
 }
@@ -448,18 +436,18 @@ static void writeMeterLeds(int level) {
   uint8_t v = level >= 1 ? ledPwm() : 0;
   for (int p : LED_PINS) ledcWrite(p, v);
 }
-static void meterLedsDigital(int level) { // individual reds, shared PWM cannot
-  ledsDetachOff();
-  for (int i = 0; i < constrain(level, 0, 4); i++) digitalWrite(LED_PINS[i], HIGH);
-  if (level >= 4) digitalWrite(RGB_PINS[1], LOW); // green = strong signal
-}
 static void applyNotifyLeds(bool r, bool g, bool b, bool br) {
   if (!r && !g && !b && !br) { ledsDetachOff(); return; }
   ledsPwmInit();
   if (ledBright == 0 || dndMode) { ledsDetachOff(); return; }
   uint8_t inv = (uint8_t)(255 - ledPwm());
-  ledcWrite(1, r ? inv : 255); ledcWrite(4, g ? inv : 255); ledcWrite(34, b ? inv : 255);
+  ledcWrite(1, r ? inv : 255); ledcWrite(34, g ? inv : 255); ledcWrite(4, b ? inv : 255);
   writeMeterLeds(br ? 1 : 0);
+}
+static void meterLedsDigital(int level) {
+  ledsDetachOff();
+  for (int i = 0; i < constrain(level, 0, 4); i++) digitalWrite(LED_PINS[i], HIGH);
+  if (level >= 4) digitalWrite(RGB_PINS[1], LOW);
 }
 static void setLeds(int level, bool allowDetach = true) {
   if (level <= 0 && allowDetach) { ledsDetachOff(); return; }
@@ -469,7 +457,7 @@ static void setRgb(bool r, bool g, bool b) {
   if ((!r && !g && !b) || ledBright == 0) { if (ledPwmAttached) for (int p : RGB_PINS) ledcWrite(p, 255); return; }
   ledsPwmInit();
   uint8_t inv = (uint8_t)(255 - ledPwm());
-  ledcWrite(1, r ? inv : 255); ledcWrite(4, g ? inv : 255); ledcWrite(34, b ? inv : 255);
+  ledcWrite(1, r ? inv : 255); ledcWrite(34, g ? inv : 255); ledcWrite(4, b ? inv : 255);
 }
 static void allLedsOff() { ledsDetachOff(); }
 static void probeTopLedsDigital(int step, bool active) {
@@ -481,15 +469,12 @@ static void probeTopLedsDigital(int step, bool active) {
 }
 
 static uint32_t fbHash = 0;
-// IO36 cannot do hardware PWM (flash/PSRAM pin), so dim in software:
-// timer toggles the pin at 1000Hz, LOW = backlight on.
-static const int BL_STEPS[] = {3, 8, 14, 20}; // of 20: LOW MED HIGH MAX
+static const int BL_STEPS[] = {3, 8, 14, 20};
 static volatile int blOnSteps = 20;
 static esp_timer_handle_t blTimer = nullptr;
 static void blTick(void *) { static int phase = 0; phase = (phase + 1) % 20; digitalWrite(TFT_BL, phase < blOnSteps ? LOW : HIGH); }
 static void blApply() {
-  blOnSteps = BL_STEPS[constrain(brightIdx, 0, 3)];
-  pinMode(TFT_BL, OUTPUT);
+  blOnSteps = BL_STEPS[constrain(brightIdx, 0, 3)]; pinMode(TFT_BL, OUTPUT);
   if (blOnSteps >= 20) { if (blTimer) esp_timer_stop(blTimer); digitalWrite(TFT_BL, LOW); return; }
   if (!blTimer) { esp_timer_create_args_t a = {}; a.callback = blTick; a.name = "bl"; esp_timer_create(&a, &blTimer); }
   esp_timer_stop(blTimer); esp_timer_start_periodic(blTimer, 50);
@@ -1689,9 +1674,9 @@ static void render(uint32_t now) {
   }
 
   if (mode == M_POLICE) {
-    if (blTimer) esp_timer_stop(blTimer); pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, HIGH); // backlight off
+    if (blTimer) esp_timer_stop(blTimer); pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, HIGH);
     gfx->fillScreen(BG);
-    uint32_t ph = now % 480; bool red = ph < 240; bool burst = (ph % 120) < 70; // double strobe each side
+    uint32_t ph = now % 480; bool red = ph < 240; bool burst = (ph % 120) < 70;
     ledsDetachOff();
     if (burst && red) { for (int p : LED_PINS) digitalWrite(p, HIGH); digitalWrite(RGB_PINS[0], LOW); }
     if (burst && !red) digitalWrite(RGB_PINS[2], LOW);
@@ -1915,7 +1900,7 @@ static void render(uint32_t now) {
       wrapText(94, 2, BRIGHT, navInstr.length() ? navInstr : String("WAIT PHONE NAV"));
       if (navEta.length()) centre(118, 1, MID, navEta.substring(0, 20));
     }
-    else if (mode == M_LEDTEST) { int step = (now / 900) % 8; static const int PINS[8] = {6,48,47,45,1,4,34,-1}; static const char *LBL[8] = {"LED1 IO6","LED2 IO48","LED3 IO47","LED4 IO45","IO1 RGB-R","IO4 RGB-G","RGB-B IO34","ALL LEDS"};
+    else if (mode == M_LEDTEST) { int step = (now / 900) % 8; static const int PINS[8] = {6,48,47,45,1,34,4,-1}; static const char *LBL[8] = {"LED1 IO6","LED2 IO48","LED3 IO47","LED4 IO45","IO1 RGB-R","IO34 RGB-G","IO4 RGB-B","ALL LEDS"};
       ledsDetachOff(); // digital drive so shared-channel reds light one at a time
       if (step == 7) { for (int p : LED_PINS) digitalWrite(p, HIGH); for (int p : RGB_PINS) digitalWrite(p, LOW); }
       else if (step < 4) digitalWrite(PINS[step], HIGH);
