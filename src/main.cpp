@@ -23,7 +23,7 @@ jobs:
           fetch-depth: 0
 
       - name: Read version from code
-        id: ver
+        id: verc
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
