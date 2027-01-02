@@ -1,11 +1,10 @@
-// DIONOS - Orion Watch CFW v6.4.1
+// DIONOS - Orion Watch CFW v6.4.2
 // What's changed:
-// - Watchface: orange corner cursors removed
-// - Bluetooth/Wi-Fi icons now proper blue, phone icon white
-// - Time is now 3D layered 80s-logo style with scanlines through it
-// - Weather text fits in full, scrolls if the condition is long
-// - ECG pulse and colon now run in sync with the actual seconds
-// - Date bolder, battery redrawn as segmented blocks
+// - OTA fix: feed/disable loop watchdog during download (was
+//   rebooting at ~6% since watchdog added in 6.4.0)
+// - Watchface from 6.4.1: blue BT/Wi-Fi icons, 3D scanline time,
+//   no corner cursors, weather fits/scrolls, pulse synced to
+//   seconds, bold date, segmented battery
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <HTTPClient.h>
@@ -38,7 +37,7 @@
 #include "dionos_ota.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "6.4.1"
+#define FW_VERSION "6.4.2"
 #endif
 
 // ---- Pins (Orion Watch schematic v1.0) ----
@@ -1020,12 +1019,15 @@ static void runGitHubOta() {
     if (!yes) { radioOff(); otaStatus = "CLK: CHECK GH"; otaPct = -1; otaBusy = false; mode = M_OPTIONS; cachedMode = (Mode)-1; uiDirty = true; return; }
   }
   httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS); httpUpdate.rebootOnUpdate(true);
+  disableLoopWDT();
   httpUpdate.onProgress([&](int cur, int total) {
+    feedLoopWDT();
     otaPct = total > 0 ? (cur * 100) / total : 0;
     otaStatus = String("DL v") + newVer + " " + otaPct + "%";
     render(millis()); flushGfx();
   });
   t_httpUpdate_return ret = httpUpdate.update(client, OTA_CFG.binUrl);
+  enableLoopWDT();
   radioOff();
   if (ret == HTTP_UPDATE_FAILED) { otaStatus = "ERR " + String(httpUpdate.getLastError()); otaPct = -1; pulseVibro(150); }
   else if (ret == HTTP_UPDATE_NO_UPDATES) { otaStatus = "NO UPDATE"; }
